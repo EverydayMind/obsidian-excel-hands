@@ -1,0 +1,46 @@
+.excel-hands { display: flex; flex-direction: column; height: 100%; padding: 0; overflow: hidden; }
+.excel-hands .eh-error { padding: 16px; color: var(--text-error); }
+.eh-toolbar, .eh-send { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--background-modifier-border); flex: 0 0 auto; }
+.eh-send { flex-wrap: wrap; background: var(--background-secondary); font-size: var(--font-ui-smaller); }
+.eh-label { font-weight: 600; color: var(--text-muted); }
+.eh-hint { color: var(--text-faint); margin-left: auto; }
+.eh-check { display: inline-flex; align-items: center; gap: 4px; }
+.eh-namebox { width: 110px; text-align: center; font-variant-numeric: tabular-nums; }
+.eh-formula { flex: 1 1 auto; min-width: 0; font-family: var(--font-monospace); }
+.eh-scroll { position: relative; flex: 1 1 auto; overflow: auto; outline: none; background: var(--background-primary); }
+.eh-sizer { position: relative; }
+.eh-window { position: absolute; left: 0; }
+.eh-grid { border-collapse: separate; border-spacing: 0; table-layout: fixed; font-size: var(--font-ui-small); }
+.eh-grid th, .eh-grid td { box-sizing: border-box; height: 24px; padding: 0 6px; border-right: 1px solid var(--background-modifier-border); border-bottom: 1px solid var(--background-modifier-border); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.eh-grid thead th { position: sticky; top: 0; z-index: 2; height: 26px; background: var(--background-secondary); color: var(--text-muted); font-weight: 500; text-align: center; }
+.eh-grid tbody th { position: sticky; left: 0; z-index: 1; background: var(--background-secondary); color: var(--text-muted); font-weight: 400; text-align: center; }
+.eh-grid thead th.eh-corner { left: 0; z-index: 3; }
+.eh-grid th.eh-hl { background: var(--background-modifier-hover); color: var(--text-normal); }
+.eh-grid td { cursor: cell; user-select: none; background-color: var(--eh-fill, transparent); color: var(--eh-fc, inherit); }
+.eh-grid td.eh-num, .eh-grid td.eh-general-number { text-align: right; font-variant-numeric: tabular-nums; }
+.eh-grid td.eh-sel { --eh-selection: color-mix(in srgb, var(--interactive-accent) 22%, transparent); background-image: linear-gradient(var(--eh-selection), var(--eh-selection)); }
+.eh-grid td.eh-active { outline: 2px solid var(--interactive-accent); outline-offset: -2px; }
+.eh-grid td.eh-err { color: var(--eh-fc, var(--text-error)); }
+.eh-grid td.eh-formula-cell { color: var(--eh-fc, var(--text-accent)); }
+/* A text colour that would vanish on this theme's background (no fill behind it) gives way to the theme's text. */
+.theme-light .eh-grid td.eh-fc-light, .theme-dark .eh-grid td.eh-fc-dark { color: var(--text-normal); }
+.eh-grid td.eh-bold { font-weight: bold; }
+.eh-grid td.eh-italic { font-style: italic; }
+.eh-grid td.eh-underline { text-decoration-line: underline; }
+.eh-grid td.eh-strike { text-decoration-line: line-through; }
+.eh-grid td.eh-underline.eh-strike { text-decoration-line: underline line-through; }
+.eh-grid td.eh-h-left, .eh-grid td.eh-h-fill { text-align: left; }
+.eh-grid td.eh-h-center, .eh-grid td.eh-h-centerContinuous { text-align: center; }
+.eh-grid td.eh-h-right { text-align: right; }
+.eh-grid td.eh-h-justify, .eh-grid td.eh-h-distributed { text-align: justify; text-align-last: justify; }
+.eh-grid td.eh-v-top { vertical-align: top; }
+.eh-grid td.eh-v-bottom { vertical-align: bottom; }
+.eh-grid td.eh-v-center, .eh-grid td.eh-v-distributed, .eh-grid td.eh-v-justify { vertical-align: middle; }
+.eh-grid td .eh-editor { width: 100%; height: 100%; margin: 0; padding: 0 4px; border: 0; border-radius: 0; box-shadow: none; background: var(--background-primary); }
+.eh-status { flex: 0 0 auto; padding: 2px 10px; border-top: 1px solid var(--background-modifier-border); color: var(--text-muted); font-size: var(--font-ui-smaller); }
+.eh-tabs { flex: 0 0 auto; display: flex; gap: 2px; padding: 2px 6px; overflow-x: auto; background: var(--background-secondary); border-top: 1px solid var(--background-modifier-border); }
+.eh-tab { height: 24px; padding: 0 12px; border: 0; border-radius: var(--radius-s) var(--radius-s) 0 0; background: transparent; box-shadow: none; color: var(--text-muted); }
+.eh-tab.is-active { background: var(--background-primary); color: var(--text-normal); font-weight: 600; }
+
+.eh-cols { width: 190px; }
+.eh-preview { max-height: 50vh; overflow: auto; white-space: pre; font-size: var(--font-ui-smaller); user-select: text; }

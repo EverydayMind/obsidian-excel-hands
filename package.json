@@ -1,0 +1,39 @@
+{
+  "name": "obsidian-excel-hands",
+  "version": "0.2.0",
+  "description": "View and edit Excel (.xlsx) workbooks in a tab, save only the cells you changed, and hand a selected range to Markdown or an AI agent.",
+  "main": "main.js",
+  "private": true,
+  "type": "module",
+  "author": "everydaymind",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build": "node esbuild.config.mjs",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint src manifest.json --max-warnings 0",
+    "release:check": "node scripts/check-release.mjs",
+    "check:bundle": "node scripts/check-bundle.mjs main.js",
+    "check:reproducible": "node scripts/check-reproducible-build.mjs"
+  },
+  "dependencies": {
+    "jszip": "3.10.2"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.12",
+    "eslint": "9.39.5",
+    "eslint-plugin-obsidianmd": "0.6.0",
+    "obsidian": "1.16.0",
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.71.0"
+  },
+  "overrides": {
+    "moment": "2.31.0",
+    "minimatch@>=7.0.0 <11.0.1": "11.0.5",
+    "eslint-plugin-obsidianmd": {
+      "obsidian": "$obsidian"
+    }
+  }
+}

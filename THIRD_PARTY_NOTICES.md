@@ -1,10 +1,17 @@
 # Third-party notices
 
-## 번들에 포함됨
+## Bundled in main.js
 
-* **JSZip** 3.10.2 — MIT 또는 GPL-3.0 이중 라이선스. 이 프로젝트는 MIT 조건으로 사용한다. https://github.com/Stuk/jszip
+| Package | Version | License | Source |
+| --- | --- | --- | --- |
+| JSZip | 3.10.2 | MIT or GPL-3.0-or-later; used here under MIT | https://github.com/Stuk/jszip |
+| pako | 1.0.11 | MIT and Zlib | https://github.com/nodeca/pako |
+| lie | 3.3.0 | MIT | https://github.com/calvinmetcalf/lie |
+| immediate | 3.0.6 | MIT | https://github.com/calvinmetcalf/immediate |
+| setimmediate | 1.0.5 | MIT | https://github.com/YuzuJS/setImmediate |
 
-## 참고만 함 (코드·자산 미포함)
+pako, lie, immediate and setimmediate come with JSZip.
 
-* **GenOffice** (`genspark-ai/genoffice`, Apache-2.0) — OOXML을 원본 파트 단위로 패치해 보존하는 방식과 `sheet read`/`sheet apply` 명령 모델을 참고했다. 소스를 복사하거나 번들하지 않았다. 이후 코드를 가져오면 Apache-2.0 고지와 변경 표시를 여기에 추가한다.
-* **Univer** — 채택하지 않았다(DECISIONS §1).
+## Referenced only (no code or assets included)
+
+* **GenOffice** (`genspark-ai/genoffice`, Apache-2.0): its way of patching OOXML part by part was consulted. No source is copied or bundled.

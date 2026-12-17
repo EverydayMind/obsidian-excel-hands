@@ -1,7 +1,7 @@
 {
   "id": "excel-hands",
   "name": "Excel Hands",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "minAppVersion": "1.7.2",
   "description": "View and edit Excel (.xlsx) workbooks in a tab, save only the cells you changed, and hand a selected range to Markdown or an AI agent.",
   "author": "everydaymind",

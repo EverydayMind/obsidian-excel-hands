@@ -1,13 +1,16 @@
+import { findCells } from '../find';
+import { MAX_COLS, lettersToCol } from '../xlsx/address';
+import { sheetDataExtent } from '../xlsx/model';
 import { getLocale, translator, type Locale } from '../i18n/locale';
 import { DEFAULT_EXTRACT, type ExtractFormat, MAX_AGENT_CELLS, type ValueMode, extractRange, unknownColumns } from '../extract';
 import type { WorkbookSession } from '../session';
-import { type RangeRef, parseRange, rangeSize, rangeToA1 } from '../xlsx/address';
+import { type RangeRef, colToLetters, parseRange, rangeSize, rangeToA1 } from '../xlsx/address';
 import { AGGREGATE_FUNCTIONS, AGGREGATE_SORTS, AggregateError, type AggregateFunction, type AggregateSort, aggregateRange, toPercent } from '../aggregate';
 
 /**
  * agentinterop v1 provider. An agent host (Verbex) finds this object on the plugin instance under
  * AGENT_CAPABILITY_PROVIDER and calls describe()/callTool(). It knows nothing about any particular host.
- * Every tool here has the read effect: the model gets cells, never a way to change the workbook (DECISIONS 4).
+ * Every tool here has the read effect: the model gets cells, never a way to change the workbook.
  */
 export const AGENT_CAPABILITY_PROVIDER = Symbol.for('dev.agentinterop.capability-provider');
 export const PROVIDERS_CHANGED_EVENT = 'agentinterop:providers-changed';
@@ -72,6 +75,17 @@ function createDefinitions(locale: Locale) {
       annotations: { readOnlyHint: true }, _meta: meta([t('agent_provider_21'), t('agent_provider_22'), t('agent_provider_23'), 'read', 'range', 'sheet']),
     },
     {
+      name: 'find_cells', title: t('find_title'), description: t('find_description'),
+      inputSchema: { type: 'object', additionalProperties: false, required: ['path', 'query'], properties: {
+        path: { ...PATH, description: t('find_path') },
+        query: { type: 'string', minLength: 1, maxLength: 200, description: t('find_query') },
+        match: { type: 'string', enum: ['exact', 'contains'], description: t('find_match') },
+        sheet: { type: 'string', minLength: 1, maxLength: 64, description: t('find_sheet') },
+        columns: { ...COLUMNS, description: t('find_columns') },
+        limit: { type: 'integer', minimum: 1, maximum: 100, description: t('find_limit') },
+      } }, annotations: { readOnlyHint: true }, _meta: meta(locale === 'ko' ? [t('find_keyword_1'), t('find_keyword_2'), t('find_keyword_3'), 'find', 'search'] : ['find', 'search', 'look up']),
+    },
+    {
       name: 'aggregate_range', title: t('agent_provider_24'),
       description: t('agent_provider_25'),
       inputSchema: {
@@ -86,6 +100,13 @@ function createDefinitions(locale: Locale) {
           sort: { type: 'string', enum: [...AGGREGATE_SORTS], description: t('agent_provider_31') },
           limit: { type: 'integer', minimum: 1, maximum: 100, description: t('agent_provider_32') },
           header: { type: 'boolean', description: t('agent_provider_33') },
+          where: { type: 'array', minItems: 1, maxItems: 8, description: t('where_description'), items: {
+            type: 'object', additionalProperties: false, required: ['column', 'op', 'value'], properties: {
+              column: { type: 'string', minLength: 1, maxLength: 3, description: t('where_column_description') },
+              op: { type: 'string', enum: ['eq', 'ne', 'contains', 'gt', 'gte', 'lt', 'lte'], description: t('where_op_description') },
+              value: { type: 'string', minLength: 1, maxLength: 200, description: t('where_value_description') },
+            },
+          } },
         },
       },
       annotations: { readOnlyHint: true }, _meta: meta([t('agent_provider_34'), t('agent_provider_35'), t('agent_provider_36'), t('agent_provider_37'), t('agent_provider_38'), t('agent_provider_39'), t('agent_provider_40'), t('agent_provider_41'), 'aggregate', 'pivot', 'sum']),
@@ -141,6 +162,25 @@ export function createAgentProvider(host: AgentHostPort, options: { version: str
   const snapshots = new Map<string, { path: string; sessionId: string; sheet: string; range: RangeRef; revision: number }>();
   const resultLength = (result: ToolResult) => [...result.content.map(c => c.text), ...(result.structuredContent ? [JSON.stringify(result.structuredContent)] : [])].join('\n').length;
 
+  // The band is chosen from the result as it stands, which already holds the sheet's data extent.
+  function addFacts(result: ToolResult, text: string, field?: JsonObject): boolean {
+    const before = resultLength(result), oldText = result.content[0].text, oldStructured = result.structuredContent;
+    const split = oldText.indexOf('\n\n');
+    result.content[0].text = split < 0 ? `${oldText}\n${text}` : `${oldText.slice(0, split)}\n${text}${oldText.slice(split)}`;
+    if (field && oldStructured) result.structuredContent = { ...oldStructured, ...field };
+    if (resultLength(result) <= Math.min(40_000, before <= 8_000 ? 8_000 : 40_000)) return true;
+    result.content[0].text = oldText;
+    result.structuredContent = oldStructured;
+    return false;
+  }
+
+  function missingSheet(session: WorkbookSession, sheetName: string | undefined, key: 'agent_provider_48' | 'agent_provider_73'): ToolFailure {
+    const available = session.workbook.sheets.map(s => s.name);
+    const list = available.slice(0, 10).map(s => JSON.stringify(s.slice(0, 64))).join(', ');
+    const suffix = t('wp6_sheets', [available.length, list]);
+    return new ToolFailure(fail('SHEET_NOT_FOUND', t(key, [sheetName]) + suffix, true, { available }));
+  }
+
   const checkAbort = (ctx?: InvocationContext) => { if (ctx?.signal?.aborted) throw new ToolFailure(fail('CANCELLED', t('agent_provider_43'), true)); };
 
   async function sessionFor(path: string | undefined, ctx?: InvocationContext): Promise<WorkbookSession> {
@@ -157,13 +197,60 @@ export function createAgentProvider(host: AgentHostPort, options: { version: str
     return loaded;
   }
 
-  function extractFor(session: WorkbookSession, sheetName: string | undefined, range: RangeRef, args: JsonObject, revisionNote?: string, sizing = false): ToolResult {
+  /**
+   * Where the sheet's data lies relative to the requested range. A suggested next call names the workbook and sheet
+   * that were read, so it never depends on what is active later. A next page stays within the cell limit and, judged
+   * by the characters per row of the page just read, usually within the result limit; a page that still overflows is
+   * refused like any other read.
+   */
+  function extentInfo(extent: RangeRef | undefined, target: { path: string; sheet: string }, range: RangeRef, args: JsonObject, aggregate: boolean, rowChars?: () => number | undefined): { data: JsonObject; text: string } {
+    if (!extent) return { data: { range: null, covered: true }, text: t('extent_empty') };
+    const outside: JsonObject = {};
+    // Each side is clipped to the data, so a range lying wholly beside the data does not claim empty rows or columns.
+    if (extent.start.row < range.start.row) outside.above = [extent.start.row, Math.min(range.start.row - 1, extent.end.row)];
+    if (extent.end.row > range.end.row) outside.below = [Math.max(range.end.row + 1, extent.start.row), extent.end.row];
+    if (extent.start.col < range.start.col) outside.left = [colToLetters(extent.start.col), colToLetters(Math.min(range.start.col - 1, extent.end.col))];
+    if (extent.end.col > range.end.col) outside.right = [colToLetters(Math.max(range.end.col + 1, extent.start.col)), colToLetters(extent.end.col)];
+    const covered = !Object.keys(outside).length, address = rangeToA1(extent);
+    const span = (pair: Json) => { const [a, b] = (pair as (number | string)[]).map(String); return a === b ? a : `${a}${locale === 'ko' ? '~' : '-'}${b}`; };
+    const sides = (['above', 'below', 'left', 'right'] as const).filter(k => outside[k]).map(k => t(`extent_${k}`, [span(outside[k])]));
+    let text = covered ? t('extent_covered', [address]) : t('extent_outside', [address, sides.join(', ')]);
+    const data: JsonObject = { range: address, covered, ...(covered ? {} : { outside }) };
+    // A suggestion only where the next call is plain: an aggregate that starts at the first data row (or right below
+    // it without a header) and was cut short, or the next page of a read that overlaps the data columns.
+    const overlapsColumns = range.start.col <= extent.end.col && range.end.col >= extent.start.col;
+    const above = outside.above as number[] | undefined;
+    const fromTop = !above || (args.header === false && above[0] === above[1]);
+    // A name longer than the tools' own argument limits could not be passed back.
+    const callable = target.sheet.length <= 64 && target.path.length <= 1024;
+    if (outside.below && overlapsColumns && callable && (!aggregate || fromTop)) {
+      const width = rangeSize(range).cols;
+      if (aggregate) {
+        const end = Math.min(extent.end.row, range.start.row + Math.floor(200_000 / width) - 1);
+        if (end > range.end.row) {
+          const next: JsonObject = { ...args, path: target.path, sheet: target.sheet, range: rangeToA1({ start: range.start, end: { row: end, col: range.end.col } }) };
+          data.next = next; text += t(end < extent.end.row ? 'extent_widening' : 'extent_covering', [JSON.stringify(next)]);
+        }
+      } else {
+        const perRow = rowChars?.();
+        const rows = Math.max(1, Math.min(Math.floor(MAX_AGENT_CELLS / width), perRow ? Math.floor(36_000 / perRow) : Infinity));
+        const nextRange = rangeToA1({ start: { row: range.end.row + 1, col: range.start.col }, end: { row: Math.min(extent.end.row, range.end.row + rows), col: range.end.col } });
+        const next: JsonObject = { ...args, path: target.path, sheet: target.sheet, range: nextRange, header: false };
+        data.next = next; text += t('extent_next', [JSON.stringify(next)]);
+      }
+    }
+    return { data, text };
+  }
+
+  function extractFor(session: WorkbookSession, sheetName: string | undefined, range: RangeRef, args: JsonObject, revisionNote?: string, sizing = false, includeFacts: boolean | { extent: RangeRef | undefined } = false): ToolResult {
     const sheet = session.sheetByName(sheetName);
-    if (!sheet) throw new ToolFailure(fail('SHEET_NOT_FOUND', t('agent_provider_48', [sheetName]), true, { available: session.workbook.sheets.map(s => s.name) }));
+    if (!sheet) throw missingSheet(session, sheetName, 'agent_provider_48');
     const size = rangeSize(range);
     if (size.cells > MAX_AGENT_CELLS) {
+      const cols = Math.min(size.cols, MAX_AGENT_CELLS);
+      const rows = Math.floor(MAX_AGENT_CELLS / cols);
       throw new ToolFailure(fail('RANGE_TOO_LARGE', t('agent_provider_49', [size.cells, MAX_AGENT_CELLS]), true,
-        { cells: size.cells, max: MAX_AGENT_CELLS, suggestion: t('agent_provider_50', [rangeToA1({ start: range.start, end: { row: Math.min(range.end.row, range.start.row + Math.floor(MAX_AGENT_CELLS / size.cols) - 1), col: range.end.col } })]) }));
+        { cells: size.cells, max: MAX_AGENT_CELLS, suggestion: t('agent_provider_50', [rangeToA1({ start: range.start, end: { row: Math.min(range.end.row, range.start.row + rows - 1), col: range.start.col + cols - 1 } })]) }));
     }
     const columns = Array.isArray(args.columns) ? args.columns.filter((c): c is string => typeof c === 'string').map(c => c.toUpperCase()) : undefined;
     const unknown = columns ? unknownColumns(range, columns) : [];
@@ -175,8 +262,13 @@ export function createAgentProvider(host: AgentHostPort, options: { version: str
       valueMode: (args.values as ValueMode | undefined) ?? DEFAULT_EXTRACT.valueMode,
       header: typeof args.header === 'boolean' ? args.header : DEFAULT_EXTRACT.header,
     }, locale);
+    const known = includeFacts ? (typeof includeFacts === 'object' ? includeFacts : { extent: sheetDataExtent(sheet) }) : undefined;
+    const rowCount = e.data.rows.length;
+    const rowChars = () => rowCount ? (e.text.length + JSON.stringify(e.data.rows).length) / rowCount : undefined;
+    const extent = known ? extentInfo(known.extent, { path: session.path, sheet: e.sheet }, range, args, false, rowChars) : undefined;
     const notes = [
       t('agent_provider_52', [session.path, e.sheet, e.range, e.cells, e.tokens, e.valueMode === 'values' ? t('agent_provider_53') : e.valueMode === 'raw' ? t('agent_provider_54') : t('agent_provider_55')]),
+      ...(extent ? [extent.text] : []),
       ...(session.dirty ? [t('agent_provider_56')] : []),
       ...(e.formulaCells ? [t('agent_provider_57', [e.formulaCells])] : []),
       ...(e.uncalculated ? [t('agent_provider_58', [e.uncalculated])] : []),
@@ -186,30 +278,65 @@ export function createAgentProvider(host: AgentHostPort, options: { version: str
     const result: ToolResult = {
       content: [{ type: 'text', text: `${notes.join('\n')}\n\n${e.text}` }],
       structuredContent: { path: session.path, sheet: e.sheet, range: e.range, revision: session.revision, sessionId: session.sessionId, dirty: session.dirty,
-        cells: e.cells, valueMode: e.valueMode, formulaCells: e.formulaCells, uncalculated: e.uncalculated, unavailableFormulas: e.unavailableFormulas, columns: e.data.columns, rows: e.data.rows as Json },
+        ...(extent ? { dataExtent: extent.data } : {}), cells: e.cells, valueMode: e.valueMode, formulaCells: e.formulaCells, uncalculated: e.uncalculated, unavailableFormulas: e.unavailableFormulas, columns: e.data.columns, rows: e.data.rows as Json },
       _meta: { 'dev.agentinterop/resource': { path: session.path } },
     };
     if (!sizing && resultLength(result) > 40_000) {
-      let low = range.start.row, high = range.end.row - 1, best: RangeRef | undefined;
-      while (low <= high) {
-        const mid = Math.floor((low + high) / 2), candidate = { start: range.start, end: { row: mid, col: range.end.col } };
-        if (resultLength(extractFor(session, sheetName, candidate, args, revisionNote, true)) <= 40_000) { best = candidate; low = mid + 1; } else high = mid - 1;
-      }
+      const fits = (row: number) => resultLength(extractFor(session, sheetName, { start: range.start, end: { row, col: range.end.col } }, args, revisionNote, true, known ?? false)) <= 40_000;
+      const largest = (low: number, high: number) => {
+        let found: number | undefined;
+        while (low <= high) { const mid = Math.floor((low + high) / 2); if (fits(mid)) { found = mid; low = mid + 1; } else high = mid - 1; }
+        return found;
+      };
+      // A shorter range that stops above the last data row also carries a next-page call, so the length grows with
+      // the row count only on each side of that row; search the side that reaches it first.
+      const low = range.start.row, high = range.end.row - 1, last = known?.extent?.end.row;
+      const row = last !== undefined && last > low && last <= high ? largest(last, high) ?? largest(low, last - 1) : largest(low, high);
+      const best = row === undefined ? undefined : { start: range.start, end: { row, col: range.end.col } };
       const suggestion = best ? rangeToA1(best) : t('result_columns');
       throw new ToolFailure(fail('RANGE_TOO_LARGE', `${t('result_large')} ${best ? t('result_range', [suggestion]) : suggestion}`, true, { suggestion }));
+    }
+    if (!sizing && includeFacts) {
+      const errors: string[] = [];
+      for (const [row, cells] of sheet.rows) if (row >= range.start.row && row <= range.end.row) {
+        for (const [col, cell] of cells) if (col >= range.start.col && col <= range.end.col && cell.error) errors.push(`${colToLetters(col)}${row}`);
+      }
+      const layout = sheet.layout;
+      const merges = layout?.merges.ranges.filter(m => m.start.row <= range.end.row && m.end.row >= range.start.row && m.start.col <= range.end.col && m.end.col >= range.start.col).map(rangeToA1);
+      const hiddenRows: number[] = [], hiddenColumns: string[] = [];
+      if (layout) {
+        const exceptions = new Set(layout.rowExceptions);
+        for (let row = range.start.row; row <= range.end.row; row++) if (layout.zeroHeight !== exceptions.has(row)) hiddenRows.push(row);
+        for (let col = range.start.col; col <= range.end.col; col++) {
+          const definition = [...layout.columns].reverse().find(c => c.min <= col && c.max >= col);
+          if (definition?.hidden) hiddenColumns.push(colToLetters(col));
+        }
+      }
+      const facts: JsonObject = { ...(layout ? { merges: merges!, hiddenRows, hiddenColumns } : {}), errorCells: errors };
+      const counts: JsonObject = { ...(layout ? { merges: merges!.length, hiddenRows: hiddenRows.length, hiddenColumns: hiddenColumns.length } : {}), errorCells: errors.length };
+      const summary = t('wp6_facts', [layout ? t('wp6_layout', [merges!.length, hiddenRows.length, hiddenColumns.length]) : '', errors.length]);
+      // A range with nothing merged, hidden or in error keeps its result unchanged.
+      const anyFact = errors.length > 0 || (!!layout && (merges!.length > 0 || hiddenRows.length > 0 || hiddenColumns.length > 0));
+      if (anyFact && !addFacts(result, `${summary}: ${JSON.stringify(facts)}`, { rangeFacts: facts })) addFacts(result, summary, { rangeFacts: counts });
     }
     return result;
   }
 
   function rangeArgs(args: JsonObject): { sheet?: string; range: RangeRef } {
     if (typeof args.range !== 'string') throw new ToolFailure(fail('INVALID_ARGUMENT', t('agent_provider_60'), true, { path: 'range' }));
+    let parsed: ReturnType<typeof parseRange>;
     try {
-      const parsed = parseRange(args.range, locale);
-      const sheet = typeof args.sheet === 'string' ? args.sheet : parsed.sheet;
-      return { ...(sheet === undefined ? {} : { sheet }), range: parsed.range };
+      parsed = parseRange(args.range, locale);
     } catch (error) {
       throw new ToolFailure(fail('INVALID_ARGUMENT', (error as Error).message, true, { path: 'range', suggestion: t('agent_provider_61') }));
     }
+    if (typeof args.sheet === 'string' && parsed.sheet !== undefined && args.sheet !== parsed.sheet) {
+      const example = JSON.stringify({ ...args, range: rangeToA1(parsed.range) });
+      const message = t('range_sheet_conflict', [JSON.stringify(args.sheet), JSON.stringify(args.range), example]);
+      throw new ToolFailure(fail('INVALID_ARGUMENT', message, true, { path: 'range' }));
+    }
+    const sheet = typeof args.sheet === 'string' ? args.sheet : parsed.sheet;
+    return { ...(sheet === undefined ? {} : { sheet }), range: parsed.range };
   }
 
   async function listWorkbooks(): Promise<ToolResult> {
@@ -295,27 +422,75 @@ export function createAgentProvider(host: AgentHostPort, options: { version: str
           const { sheet, range } = rangeArgs(args ?? {});
           const session = await sessionFor(typeof args?.path === 'string' ? args.path : undefined, ctx);
           checkAbort(ctx);
-          return extractFor(session, sheet, range, args ?? {});
+          return extractFor(session, sheet, range, args ?? {}, undefined, false, true);
+        }
+        if (name === 'find_cells') {
+          const problems: string[] = [];
+          if (typeof args?.path !== 'string' || !args.path.length || args.path.length > 1024) problems.push(t('find_problem_path'));
+          if (typeof args?.query !== 'string' || !args.query.trim() || args.query.length > 200) problems.push(t('find_problem_query'));
+          if (args?.match !== undefined && args.match !== 'exact' && args.match !== 'contains') problems.push(t('find_problem_match'));
+          if (args?.sheet !== undefined && (typeof args.sheet !== 'string' || !args.sheet.length || args.sheet.length > 64)) problems.push(t('find_problem_sheet'));
+          if (args?.columns !== undefined) {
+            if (!Array.isArray(args.columns) || args.columns.length > 64) problems.push(t('find_problem_columns'));
+            // Entries past the 65th add nothing once the length problem is reported, and would only grow the error.
+            if (Array.isArray(args.columns)) args.columns.slice(0, 65).forEach((c, i) => { if (typeof c !== 'string' || !/^[A-Za-z]{1,3}$/.test(c) || lettersToCol(c) > MAX_COLS) problems.push(t('find_problem_column', [`columns[${i}]`])); });
+          }
+          if (args?.limit !== undefined && (typeof args.limit !== 'number' || !Number.isInteger(args.limit) || args.limit < 1 || args.limit > 100)) problems.push(t('find_problem_limit'));
+          if (problems.length) return fail('INVALID_ARGUMENT', problems.join('\n'), true, { problems });
+          const session = await sessionFor(args.path as string, ctx);
+          const sheets = args.sheet === undefined ? session.workbook.sheets : session.workbook.sheets.filter(s => s.name === args.sheet);
+          if (!sheets.length && args.sheet !== undefined) throw missingSheet(session, args.sheet as string, 'agent_provider_48');
+          const data = findCells(sheets, session.path, args.query as string, (args.match ?? 'exact') as 'exact' | 'contains', args.columns as string[] | undefined, (args.limit ?? 20) as number, () => checkAbort(ctx));
+          let sizeCut = false;
+          const render = (): ToolResult => {
+            data.shown = data.matches.length; data.truncated = data.total > data.shown;
+            const firstRows = data.firstRows.filter(r => data.matches.some(m => m.sheet === r.sheet));
+            const lines = [t('find_summary', [data.path, JSON.stringify(data.query), t(data.match === 'exact' ? 'find_exact' : 'find_contains'), data.sheetCount > 10 || data.sheetCount > data.sheets.length || data.sheets.join(', ').length > 10000 ? t('find_sheets_count', [data.sheetCount]) : t('find_sheets_names', [data.sheets.join(', ')]), t('find_columns_summary', [data.columns?.join(', ') || t('find_all')]), data.scannedCells, t(data.total === 1 ? 'find_match_one' : 'find_match_count', [data.total])])];
+            if (!data.total) lines.push(t('find_zero'));
+            if (data.containsTotal !== undefined) lines.push(t('find_contains_total', [data.containsTotal]));
+            if (data.truncated) lines.push(t('find_more', [data.total, data.shown]));
+            if (sizeCut) lines.push(t('find_size', [data.shown]));
+            if (data.uncalculated) lines.push(t('find_uncalculated', [data.uncalculated]));
+            for (const m of data.matches) lines.push(`${m.sheet}!${m.cell}${m.label ? ` (${t('find_label', [m.column, firstRows.find(r => r.sheet === m.sheet)?.row ?? 1, JSON.stringify(m.label)])})` : ''}: ${JSON.stringify(m.text)}${m.read ? ` \u00b7 ${t('find_read')} ${JSON.stringify(m.read)}` : ''}`);
+            for (const row of firstRows) lines.push(`${t('find_labels', [row.sheet, row.row])}: ${Object.entries(row.labels).map(([k, v]) => `${k} ${v.replace(/\s+/g, ' ')}`).join(' | ')}${row.truncated ? ' \u2026' : ''}`);
+            return { content: [{ type: 'text', text: lines.join('\n') }], structuredContent: { ...data, firstRows }, _meta: { 'dev.agentinterop/resource': { path: session.path } } };
+          };
+          let result = render();
+          while (resultLength(result) >= 40000 && data.matches.length) { data.matches.pop(); sizeCut = true; result = render(); }
+          while (resultLength(result) >= 40000 && data.sheets.length) { data.sheets.pop(); Object.assign(data, { sheetsTruncated: true }); result = render(); }
+          return result;
         }
         if (name === 'aggregate_range') {
           const { sheet: sheetName, range } = rangeArgs(args ?? {});
           const session = await sessionFor(typeof args?.path === 'string' ? args.path : undefined, ctx);
           checkAbort(ctx);
           const sheet = session.sheetByName(sheetName);
-          if (!sheet) throw new ToolFailure(fail('SHEET_NOT_FOUND', t('agent_provider_73', [sheetName]), true, { available: session.workbook.sheets.map(s => s.name) }));
+          if (!sheet) throw missingSheet(session, sheetName, 'agent_provider_73');
           let result: ReturnType<typeof aggregateRange>;
           try {
             result = aggregateRange(sheet, range, { groupBy: jsonText(args?.groupBy), ...(typeof args?.value === 'string' ? { value: args.value } : {}),
               ...(typeof args?.function === 'string' ? { fn: args.function as AggregateFunction } : {}), ...(typeof args?.sort === 'string' ? { sort: args.sort as AggregateSort } : {}),
+              ...(args?.where !== undefined ? { where: args.where } : {}), ...(session.workbook.date1904 ? { date1904: true } : {}),
               ...(args?.limit !== undefined ? { limit: args.limit as number } : {}), ...(typeof args?.header === 'boolean' ? { header: args.header } : {}) }, locale);
           } catch (error) {
-            if (error instanceof AggregateError) return fail('INVALID_ARGUMENT', error.message, true);
+            if (error instanceof AggregateError) return fail('INVALID_ARGUMENT', error.message, true, { problems: error.problems });
             throw error;
           }
           const shownValue = (value: number | null) => value === null ? 'null' : result.valueFormat === 'percent' ? `${toPercent(value)}%` : String(value);
+          const extent = extentInfo(sheetDataExtent(sheet), { path: session.path, sheet: sheet.name }, range, args, true);
           const lines = [
             t('agent_provider_74', [session.path, result.sheet, result.range, result.groupColumn, result.valueColumn ? `${result.valueColumn} ` : '', result.function, result.groupCount, result.truncated ? t('agent_provider_75', [result.groups.length]) : '']),
             t('agent_provider_76', [result.validRows, result.totalRows, result.excludedRows ? t('agent_provider_77', [result.excludedRows]) : '', result.missingGroupRows ? t('agent_provider_78', [result.missingGroupRows]) : '', result.uncalculatedValues ? t('agent_provider_79', [result.uncalculatedValues]) : '']),
+            ...(result.where ? [(() => {
+              const w = result.where;
+              const symbols = { eq: '=', ne: '≠', contains: t('where_contains'), gt: '>', gte: '≥', lt: '<', lte: '≤' };
+              // Text values are always quoted so a value cannot read as another condition; ordered values are validated numbers or dates.
+              const description = w.conditions.map(c => `${c.column} ${symbols[c.op]} ${['eq', 'ne', 'contains'].includes(c.op) ? JSON.stringify(c.value) : c.value}`).join(t('where_and'));
+              const details = w.incomparableByCondition.map((count, i) => count ? `where[${i}] ${count}` : '').filter(Boolean).join(', ');
+              const dateNote = w.date1904 && w.conditions.some(c => ['gt', 'gte', 'lt', 'lte'].includes(c.op) && /^\d{4}-\d{2}-\d{2}$/.test(c.value)) ? t('where_1904') : '';
+              return t('where_result', [description, w.checkedRows, w.matchedRows, w.mismatchedRows, w.incomparableRows]) + (details ? t('where_incomparable', [details]) : '') + dateNote;
+            })()] : []),
+            extent.text,
             ...((result.function === 'sum' || result.function === 'count') ? [t('agent_provider_80', [result.function, shownValue(result.total ?? null)])] : result.overall != null ? [t('agent_provider_81', [result.function, shownValue(result.overall)])] : []),
             ...(result.function === 'sum' && result.total === null ? [t('result_empty_sum')] : []),
             ...(result.cachedFormulaValues ? [t('result_formula_cache', [result.cachedFormulaValues])] : []),
@@ -324,9 +499,15 @@ export function createAgentProvider(host: AgentHostPort, options: { version: str
             ...result.groups.map(g => t('agent_provider_83', [g.group, shownValue(g.value), g.share !== undefined && g.share !== null ? ` (${(g.share * 100).toFixed(1)}%)` : '', g.changeRate !== undefined && g.changeRate !== null ? t('agent_provider_84', [(g.changeRate * 100).toFixed(1)]) : '', g.rows])),
           ];
           const response: ToolResult = { content: [{ type: 'text', text: lines.join('\n') }],
-            structuredContent: { path: session.path, revision: session.revision, dirty: session.dirty, ...result } as unknown as JsonObject,
+            structuredContent: { path: session.path, revision: session.revision, dirty: session.dirty, ...result, dataExtent: extent.data } as unknown as JsonObject,
             _meta: { 'dev.agentinterop/resource': { path: session.path } } };
-          return resultLength(response) > 40_000 ? fail('RANGE_TOO_LARGE', `${t('result_large')} ${t('result_limit')}`, true, { suggestion: t('result_limit') }) : response;
+          if (resultLength(response) > 40_000) return fail('RANGE_TOO_LARGE', `${t('result_large')} ${t('result_limit')}`, true, { suggestion: t('result_limit') });
+          const duplicateLabels = result.groups.map(g => g.group).filter((label, i, all) => all.indexOf(label) !== i);
+          if (duplicateLabels.length) {
+            const indices = result.groups.flatMap((g, i) => duplicateLabels.includes(g.group) ? [i + 1] : []);
+            addFacts(response, t('wp6_groups', [indices.join(', ')]));
+          }
+          return response;
         }
         return fail('INVALID_ARGUMENT', t('agent_provider_85'), true, { available: TOOLS.map(t => t.name as string) });
       } catch (error) {

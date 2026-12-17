@@ -47,11 +47,14 @@ Excel Hands works on its own. With [Verbex](https://github.com/EverydayMind/obsi
 | "Summarize the selected cells." | `get_selection` reads the range you selected when you sent the question. |
 | "What is the total of Sheet1!B2:F20?" | `read_range` reads the cells, with per-column sums. |
 | "Chart the totals by region." | `aggregate_range` groups and sums the cells in Excel Hands and returns labels and values ready for a chart. |
+| "What were the North region's sales from July to September?" | `aggregate_range` with conditions (`where`) includes only the rows that match, such as a date range and a region. |
+| "Which department is employee E-2417 in?" | `find_cells` finds the cells that hold a value, in every sheet or only where you say, and gives the row to read next. |
 | "Which workbooks are open?" | `list_workbooks` lists open workbooks and the `.xlsx` files in your vault. |
 
 - **The agent can only read.** It cannot change cells or save. Totals and shares are calculated by Excel Hands, not by the model.
 - The agent sees your unsaved edits, and each tool result says when it includes them.
-- One read covers at most 5,000 cells. `aggregate_range` calculates over larger ranges and sends only the result.
+- One read covers at most 5,000 cells. `aggregate_range` and `find_cells` work over larger ranges and send only the result.
+- Reads and totals also say where the sheet's data lies and whether the requested range covers all of it.
 - After installing or updating Excel Hands, approve its tools in Verbex under **Settings › Tool management › Tool approval**. Verbex offers the tools to the model only after that.
 
 ## Settings

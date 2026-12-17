@@ -1,3 +1,4 @@
+import { MAX_COLS, MAX_ROWS, type RangeRef } from './address';
 import { formatNumeric } from './numfmt';
 import type { SheetLayout } from './sheetLayout';
 import type { CellStyle } from './styles';
@@ -27,9 +28,28 @@ export interface SheetData {
 }
 
 export interface WorkbookData {
+  date1904?: true;
   sheets: SheetData[];
   styles?: CellStyle[];
   numberFormats?: Map<number, string>;
+}
+
+/** Bounds of the cells that hold a value, a formula or an error. Cells a damaged file places off the worksheet grid are ignored. */
+export function sheetDataExtent(sheet: SheetData): RangeRef | undefined {
+  let extent: RangeRef | undefined;
+  for (const [row, cells] of sheet.rows) {
+    if (!Number.isInteger(row) || row < 1 || row > MAX_ROWS) continue;
+    for (const [col, cell] of cells) {
+      if (!Number.isInteger(col) || col < 1 || col > MAX_COLS) continue;
+      if ((cell.value === null || cell.value === '') && cell.formula === undefined && !cell.error) continue;
+      if (!extent) extent = { start: { row, col }, end: { row, col } };
+      else {
+        extent.start.row = Math.min(extent.start.row, row); extent.start.col = Math.min(extent.start.col, col);
+        extent.end.row = Math.max(extent.end.row, row); extent.end.col = Math.max(extent.end.col, col);
+      }
+    }
+  }
+  return extent;
 }
 
 export function getCell(sheet: SheetData, row: number, col: number): Cell | undefined {

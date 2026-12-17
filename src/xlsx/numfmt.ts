@@ -61,12 +61,34 @@ function isDateFormat(section: string): boolean {
   return /[ymdhs]/i.test(bare) && !/[#0?]/.test(bare.replace(/[ymdhs.:\- /AMP,]/gi, ''));
 }
 
+/** "m" right after h or right before s means minutes, otherwise months. */
+function isMinuteToken(tokens: string[], i: number): boolean {
+  const prev = tokens.slice(0, i).reverse().find(x => /^(h+|\[h+\]|:)$/i.test(x) || /^[ymd]+$/i.test(x));
+  const next = tokens.slice(i + 1).find(x => /^(s+|:)$/i.test(x) || /^[ymd]+$/i.test(x));
+  return !!((prev && /^(h+|\[h+\])$/i.test(prev)) || (prev === ':' && /^(h+|\[h+\])$/i.test(tokens.slice(0, i).reverse().find(x => x !== ':') ?? '')) || (next !== undefined && /^s+$/i.test(next)));
+}
+
+/** Whether formatNumeric shows this value as a calendar date (year, month or day; not a time of day or a duration). */
+export function showsCalendarDate(value: number, code: string): boolean {
+  if (!Number.isFinite(value) || value < 0) return false;
+  const { section } = pickSection(code, value);
+  if (/^\s*@\s*$/.test(section) || !isDateFormat(section)) return false;
+  // Literals, escapes, padding (_x), fill (*x) and non-elapsed brackets show no date part.
+  const clean = section.replace(/"[^"]*"|\\.|_.|\*./g, '').replace(/\[(?!h+\]|m+\]|s+\])[^\]]*\]/gi, '');
+  const tokens = clean.match(/\[h+\]|\[m+\]|\[s+\]|AM\/PM|A\/P|y+|m+|d+|h+|s+|./gi) ?? [];
+  return tokens.some((token, i) => /^[yd]+$/i.test(token) || (/^m+$/i.test(token) && !isMinuteToken(tokens, i)));
+}
+
+export function serialDateDay(serial: number): number {
+  const days = Math.floor(serial);
+  return Date.UTC(1899, 11, 30) + (days + (serial >= 60 ? 0 : 1)) * 86_400_000;
+}
+
 function formatDate(serial: number, section: string): string {
   // Excel counts 1900-02-29 as a real day; serials above 60 are shifted by one to compensate.
   const days = Math.floor(serial);
   const ms = Math.round((serial - days) * 86_400_000);
-  const base = Date.UTC(1899, 11, 30);
-  const date = new Date(base + (days + (serial >= 60 ? 0 : 1)) * 86_400_000 + ms);
+  const date = new Date(serialDateDay(serial) + ms);
   const Y = date.getUTCFullYear(), M = date.getUTCMonth(), D = date.getUTCDate();
   const h = date.getUTCHours(), mi = date.getUTCMinutes(), s = date.getUTCSeconds();
   const ampm = /AM\/PM|A\/P/i.test(section);
@@ -83,10 +105,7 @@ function formatDate(serial: number, section: string): string {
     else if (/^h+$/.test(low)) { const hh = ampm ? (h % 12 || 12) : h; out += low.length === 1 ? String(hh) : pad(hh); }
     else if (/^s+$/.test(low)) out += low.length === 1 ? String(s) : pad(s);
     else if (/^m+$/.test(low)) {
-      // "m" right after h or right before s means minutes, otherwise months.
-      const prev = tokens.slice(0, i).reverse().find(x => /^(h+|\[h+\]|:)$/i.test(x) || /^[ymd]+$/i.test(x));
-      const next = tokens.slice(i + 1).find(x => /^(s+|:)$/i.test(x) || /^[ymd]+$/i.test(x));
-      const minute = (prev && /^(h+|\[h+\])$/i.test(prev)) || (prev === ':' && /^(h+|\[h+\])$/i.test(tokens.slice(0, i).reverse().find(x => x !== ':') ?? '')) || (next !== undefined && /^s+$/i.test(next));
+      const minute = isMinuteToken(tokens, i);
       if (minute) out += low.length === 1 ? String(mi) : pad(mi);
       else out += low.length === 1 ? String(M + 1) : low.length === 2 ? pad(M + 1) : MONTHS[M];
     } else if (/^am\/pm$|^a\/p$/i.test(t)) out += h < 12 ? 'AM' : 'PM';

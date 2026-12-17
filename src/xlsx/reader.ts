@@ -218,5 +218,9 @@ export async function readWorkbook(zip: JSZip, signal?: AbortSignal, withLayout 
     sheets.push(parseSheet(plainSpreadsheetMl(xml), info.name, info.part, strings, formats, withLayout));
   }
   signal?.throwIfAborted();
-  return { sheets, ...(styles ? { styles } : {}), ...(formats.size ? { numberFormats: formats } : {}) };
+  const workbookXml = plainSpreadsheetMl(await readPart(zip, 'xl/workbook.xml', signal));
+  const markup = (workbookXml ?? '').replace(/<!--[\s\S]*?-->|<\?[\s\S]*?\?>|<!\[CDATA\[[\s\S]*?\]\]>/g, '');
+  const workbookPr = /<(?:[\w.-]+:)?workbookPr\b[^>]*>/.exec(markup)?.[0];
+  const date1904 = workbookPr !== undefined && xmlTrue(attr(workbookPr, 'date1904'));
+  return { sheets, ...(date1904 ? { date1904: true as const } : {}), ...(styles ? { styles } : {}), ...(formats.size ? { numberFormats: formats } : {}) };
 }

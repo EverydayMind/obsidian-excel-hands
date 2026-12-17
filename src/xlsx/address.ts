@@ -41,6 +41,7 @@ export function parseRange(text: string, locale: Locale = getLocale()): { sheet?
   let body = text.trim(), sheet: string | undefined;
   const bang = body.lastIndexOf('!');
   if (bang >= 0) { sheet = body.slice(0, bang).replace(/^'(.*)'$/, '$1').replace(/''/g, "'"); body = body.slice(bang + 1); }
+  if (body.split(':').length > 2) throw new Error(translator(locale)('range_extra_colons', [JSON.stringify(text)]));
   const [a, b] = body.split(':');
   const start = parseCell(a, locale), end = b === undefined ? start : parseCell(b, locale);
   return { ...(sheet === undefined ? {} : { sheet }), range: normalizeRange({ start, end }) };

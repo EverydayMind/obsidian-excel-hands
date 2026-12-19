@@ -44,3 +44,27 @@
 
 .eh-cols { width: 190px; }
 .eh-preview { max-height: 50vh; overflow: auto; white-space: pre; font-size: var(--font-ui-smaller); user-select: text; }
+
+.eh-toolbar .eh-result-tool { flex: 0 0 auto; }
+.eh-result { padding: var(--size-4-3); overflow: auto; overflow-wrap: anywhere; user-select: text; }
+.eh-result h4 { margin: 0 0 var(--size-4-2); }
+.eh-result-actions, .eh-result-controls { display: flex; flex-wrap: wrap; align-items: center; gap: var(--size-4-2); margin-block: var(--size-4-2); }
+.eh-result-controls > * { min-width: 0; }
+.eh-result-controls .eh-result-range, .eh-result-condition { flex-basis: 100%; }
+.eh-result-condition { display: flex; flex-wrap: wrap; gap: var(--size-4-2); padding: var(--size-4-2); border: 1px solid var(--background-modifier-border); border-radius: var(--radius-s); }
+.eh-result-actions button, .eh-result-controls button { height: auto; min-height: var(--input-height); white-space: normal; }
+.eh-result-actions button[aria-pressed="true"] { color: var(--text-on-accent); background: var(--interactive-accent); }
+.eh-result-field { display: flex; flex-direction: column; flex: 1 1 7em; gap: var(--size-4-1); min-width: 0; }
+.eh-result-field input, .eh-result-field select { width: 100%; min-width: 0; }
+.eh-result-check { display: inline-flex; align-items: center; gap: var(--size-4-1); }
+.eh-result-fact, .eh-result-status { color: var(--text-muted); font-size: var(--font-ui-small); margin-block: var(--size-4-1); }
+.eh-result-status:empty { margin: 0; }
+.eh-result-group { margin-block: var(--size-4-2); border-bottom: 1px solid var(--background-modifier-border); }
+.eh-result-group summary { cursor: pointer; padding-block: var(--size-4-1); }
+.eh-result .eh-result-match { display: block; width: 100%; height: auto; background: transparent; box-shadow: none; text-align: start; white-space: normal; overflow-wrap: anywhere; }
+.eh-result .eh-result-match:hover { background: var(--background-modifier-hover); }
+.eh-result-table { overflow-x: auto; margin-block: var(--size-4-2); }
+.eh-result-table table { width: 100%; border-collapse: collapse; }
+.eh-result-table th, .eh-result-table td { padding: var(--size-4-1); border: 1px solid var(--background-modifier-border); }
+.eh-result-table th { background: var(--background-secondary); }
+.eh-result-table td:not(:first-child) { text-align: end; font-variant-numeric: tabular-nums; }

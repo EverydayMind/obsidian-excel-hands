@@ -1,5 +1,5 @@
 import { t } from './i18n/locale';
-import { type App, FileView, Modal, Notice, Scope, type TFile, type WorkspaceLeaf } from 'obsidian';
+import { type App, FileView, type Menu, Modal, Notice, Scope, setIcon, setTooltip, type TFile, type WorkspaceLeaf } from 'obsidian';
 import { DEFAULT_EXTRACT, type Extracted, type ExtractOptions, WARN_CELLS, extractRange, unknownColumns, withSourceHeading } from './extract';
 import type { WorkbookSession } from './session';
 import { type CellRef, type RangeRef, MAX_COLS, MAX_ROWS, colToLetters, normalizeRange, rangeSize, rangeToA1, cellToA1 } from './xlsx/address';
@@ -7,6 +7,8 @@ import { displayText, editText, getCell, parseInput, type SheetData } from './xl
 import { GridLayout, ROW_H, type SheetLayout } from './xlsx/sheetLayout';
 import { displayFontColor, textTone, type CellStyle } from './xlsx/styles';
 import { isXlsxExtension, shouldBeginEditOnF2 } from './policy';
+import { cellToReveal } from './resultModel';
+import type { ResultMode } from './resultView';
 
 export const VIEW_TYPE = 'excel-hands-view';
 const HEADER_H = 26, ROWNUM_W = 52, OVERSCAN = 8;
@@ -40,6 +42,7 @@ export interface ViewHost {
   activate(path: string | undefined): void;
   /** A view is closing (or switching files) while its workbook still has unsaved edits. */
   notifyUnsavedClosed(view: ExcelView, session: WorkbookSession, fileName: string): void;
+  showWorkbookResult(file: TFile, mode: ResultMode): Promise<void>;
 }
 
 class ConfirmModal extends Modal {
@@ -98,6 +101,16 @@ export class ExcelView extends FileView {
   /** Lets Obsidian offer this view for .xlsx files even when another plugin owns the extension. */
   canAcceptExtension(extension: string): boolean { return isXlsxExtension(extension); }
 
+  onPaneMenu(menu: Menu, source: string): void {
+    super.onPaneMenu(menu, source);
+    menu.addItem(item => item.setTitle(t('panel_find')).setIcon('search').onClick(() => this.openResult('find')));
+    menu.addItem(item => item.setTitle(t('panel_aggregate')).setIcon('sigma').onClick(() => this.openResult('aggregate')));
+  }
+
+  private openResult(mode: ResultMode): void {
+    if (this.file) void this.host.showWorkbookResult(this.file, mode);
+  }
+
   async onOpen(): Promise<void> {
     await super.onOpen();
     // Registered once per view, not per file; the handlers do nothing while no workbook is loaded.
@@ -147,6 +160,14 @@ export class ExcelView extends FileView {
     const bar = root.createDiv({ cls: 'eh-toolbar' });
     this.saveBtn = bar.createEl('button', { text: t('view_7'), cls: 'mod-cta eh-save' });
     this.saveBtn.onclick = () => void this.save();
+    const resultButton = (mode: ResultMode, icon: string, label: string) => {
+      const button = bar.createEl('button', { cls: 'clickable-icon eh-result-tool', attr: { 'aria-label': label, type: 'button' } });
+      setIcon(button, icon);
+      setTooltip(button, label);
+      button.onclick = () => this.openResult(mode);
+    };
+    resultButton('find', 'search', t('panel_find'));
+    resultButton('aggregate', 'sigma', t('panel_aggregate'));
     this.nameBox = bar.createEl('input', { cls: 'eh-namebox', attr: { readonly: 'true', 'aria-label': t('view_8') } });
     this.formulaBar = bar.createEl('input', { cls: 'eh-formula', attr: { placeholder: t('view_9'), 'aria-label': t('view_10') } });
     this.formulaBar.onkeydown = e => {
@@ -210,8 +231,10 @@ export class ExcelView extends FileView {
 
   // ---- model access ---------------------------------------------------------------------------------------------
   private get sheetIndex(): number { return this.session!.activeSheet; }
-  private get grid(): GridLayout {
-    const sheet = this.session!.sheet, layout = sheet.layout;
+  private get grid(): GridLayout { return this.gridFor(this.session!.sheet); }
+
+  private gridFor(sheet: SheetData): GridLayout {
+    const layout = sheet.layout;
     const rows = Math.min(MAX_ROWS, Math.max(Math.max(sheet.maxRow, layout?.maxStyledRow ?? 0, layout?.merges.maxRow ?? 0) + 50, 200));
     const cols = Math.min(MAX_COLS, Math.max(Math.max(sheet.maxCol, layout?.maxStyledCol ?? 0, layout?.merges.maxCol ?? 0) + 6, 26));
     const cached = this.gridCache;
@@ -405,6 +428,26 @@ export class ExcelView extends FileView {
     if (y < s.scrollTop) s.scrollTop = y; else if (y + ROW_H + HEADER_H > s.scrollTop + s.clientHeight) s.scrollTop = y + ROW_H + HEADER_H - s.clientHeight;
     const right = x + grid.colWidth(visibleCol) + ROWNUM_W;
     if (x < s.scrollLeft) s.scrollLeft = x; else if (right > s.scrollLeft + s.clientWidth) s.scrollLeft = right - s.clientWidth;
+  }
+
+  revealCell(sheetName: string, row: number, col: number): void {
+    const session = this.session;
+    if (!session) return;
+    const index = session.workbook.sheets.findIndex(sheet => sheet.name === sheetName);
+    if (index < 0) return;
+    const cell = cellToReveal(this.gridFor(session.workbook.sheets[index]), { row, col });
+    if (!cell) { new Notice(t('panel_hidden_cell')); return; }
+    if (this.editing) this.endEdit(true);
+    this.endDrag();
+    if (session.activeSheet !== index) {
+      session.activeSheet = index;
+      this.scroller.scrollTo(0, 0);
+    }
+    this.anchor = this.focus = cell;
+    this.renderAll();
+    this.reveal(cell);
+    this.selectionChanged();
+    this.scroller.focus();
   }
 
   private onKey(e: KeyboardEvent): void {

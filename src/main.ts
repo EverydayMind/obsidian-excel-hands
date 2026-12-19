@@ -1,5 +1,5 @@
 import { initLocale, t } from './i18n/locale';
-import { moment, normalizePath, Notice, Plugin, TFile } from 'obsidian';
+import { MarkdownView, moment, normalizePath, Notice, Plugin, TFile, type WorkspaceLeaf } from 'obsidian';
 import { AGENT_CAPABILITY_PROVIDER, type AgentProvider, PROVIDERS_CHANGED_EVENT, createAgentProvider } from './agent/provider';
 import type { ExtractOptions } from './extract';
 import { currentXlsxOwner, decideXlsxRegistration, isXlsxExtension, shouldNotifyUnsaved } from './policy';
@@ -7,15 +7,27 @@ import { SaveError, type SaveStorage, saveSession, sha256Hex } from './save';
 import { WorkbookSession } from './session';
 import { ExcelHandsSettingTab, type Settings, mergeSettings } from './settings';
 import { ExcelView, VIEW_TYPE, type ViewHost } from './view';
+import { ExcelResultView, RESULT_VIEW_TYPE, type NoteDestination, type ResultHost, type ResultMode, type ResultSelection, type ResultSource } from './resultView';
+import { mayNavigate, type FindMatch, type SearchOrigin } from './resultModel';
+import { lettersToCol } from './xlsx/address';
 
-export default class ExcelHandsPlugin extends Plugin implements ViewHost {
+interface ReadOnlySnapshot {
+  mtime: number;
+  mtimeBefore: number;
+  session: WorkbookSession;
+}
+
+export default class ExcelHandsPlugin extends Plugin implements ViewHost, ResultHost {
   settings: Settings = mergeSettings(null);
   /** View type of another plugin that already opens .xlsx files, when this plugin therefore did not register the extension. */
   xlsxOwner: string | undefined;
   private sessions = new Map<string, WorkbookSession>();
-  private readOnly = new Map<string, { mtime: number; session: WorkbookSession }>();
+  private readOnly = new Map<string, ReadOnlySnapshot>();
   /** Path of the workbook the person last looked at; views are looked up from it, never held. */
   private lastActivePath: string | undefined;
+  private lastEditNote?: { leaf: WorkspaceLeaf; file: TFile };
+  private resultRequest = 0;
+  private openingResult?: Promise<WorkspaceLeaf>;
   private unloading = false;
   private provider: AgentProvider | undefined;
   private counter = 0;
@@ -28,6 +40,7 @@ export default class ExcelHandsPlugin extends Plugin implements ViewHost {
     initLocale(() => moment.locale());
     this.settings = mergeSettings(await this.loadData());
     this.registerView(VIEW_TYPE, leaf => new ExcelView(leaf, this));
+    this.registerView(RESULT_VIEW_TYPE, leaf => new ExcelResultView(leaf, this));
     // Other plugins register their extensions while loading; deciding after layout lets us see who already owns .xlsx.
     this.app.workspace.onLayoutReady(() => this.registerXlsx());
     this.addSettingTab(new ExcelHandsSettingTab(this.app, this));
@@ -43,10 +56,18 @@ export default class ExcelHandsPlugin extends Plugin implements ViewHost {
         return true;
       },
     });
+    this.addResultCommand('find-cells', t('panel_find'), 'find');
+    this.addResultCommand('aggregate-selection', t('panel_aggregate'), 'aggregate');
     this.registerEvent(this.app.workspace.on('file-menu', (menu, file) => {
       if (!(file instanceof TFile) || !isXlsxExtension(file.extension)) return;
       menu.addItem(item => item.setTitle(t('main_open_view')).setIcon('table').onClick(() => void this.openInSpreadsheetView(file)));
+      menu.addItem(item => item.setTitle(t('panel_find')).setIcon('search').onClick(() => void this.showWorkbookResult(file, 'find')));
     }));
+    const rememberActiveNote = () => this.rememberNote(this.app.workspace.getActiveViewOfType(MarkdownView)?.leaf);
+    this.registerEvent(this.app.workspace.on('active-leaf-change', leaf => this.rememberNote(leaf)));
+    this.registerEvent(this.app.workspace.on('file-open', rememberActiveNote));
+    this.registerEvent(this.app.workspace.on('layout-change', rememberActiveNote));
+    this.app.workspace.onLayoutReady(rememberActiveNote);
 
     // Agent hosts discover this provider on the plugin instance; the plugin does not know or import any host.
     this.provider = createAgentProvider({
@@ -60,12 +81,12 @@ export default class ExcelHandsPlugin extends Plugin implements ViewHost {
     this.app.workspace.onLayoutReady(() => this.app.workspace.trigger(PROVIDERS_CHANGED_EVENT));
     // Obsidian closes this plugin's views before onunload, running cleanups last-registered first; registered last,
     // this one runs before the view type goes away, so closing views leave the single "unsaved" notice to onunload.
-    this.register(() => { this.unloading = true; });
+    this.register(() => this.stopResults());
   }
 
   onunload(): void {
     // Also set by the first registered cleanup; views closing because of this unload add no notice of their own.
-    this.unloading = true;
+    this.stopResults();
     delete (this as unknown as Record<symbol, unknown>)[AGENT_CAPABILITY_PROVIDER];
     void this.provider?.dispose();
     this.app.workspace.trigger(PROVIDERS_CHANGED_EVENT);
@@ -84,6 +105,113 @@ export default class ExcelHandsPlugin extends Plugin implements ViewHost {
 
   private openViews(): ExcelView[] {
     return this.app.workspace.getLeavesOfType(VIEW_TYPE).map(l => l.view).filter((v): v is ExcelView => v instanceof ExcelView && !!v.session);
+  }
+
+  private stopResults(): void {
+    if (this.unloading) return;
+    this.unloading = true;
+    this.lastEditNote = undefined;
+    for (const leaf of this.app.workspace.getLeavesOfType(RESULT_VIEW_TYPE)) {
+      if (leaf.view instanceof ExcelResultView) leaf.view.cancel();
+    }
+  }
+
+  private rememberNote(leaf: WorkspaceLeaf | null | undefined): void {
+    const view = leaf?.view;
+    if (leaf && view instanceof MarkdownView && view.file && view.getMode() === 'source') {
+      this.lastEditNote = { leaf, file: view.file };
+    }
+  }
+
+  noteDestination(): NoteDestination | undefined {
+    const target = this.lastEditNote;
+    if (!target) return undefined;
+    let live = false;
+    this.app.workspace.iterateAllLeaves(leaf => { if (leaf === target.leaf) live = true; });
+    const view = target.leaf.view;
+    if (!live || !(view instanceof MarkdownView) || view.file !== target.file || view.getMode() !== 'source') return undefined;
+    return { editor: view.editor, name: target.file.basename };
+  }
+
+  private addResultCommand(id: string, name: string, mode: ResultMode): void {
+    this.addCommand({
+      id, name,
+      checkCallback: checking => {
+        const view = this.app.workspace.getActiveViewOfType(ExcelView);
+        if (!(view instanceof ExcelView) || !view.file) return false;
+        if (!checking) void this.showWorkbookResult(view.file, mode, this.selectionOf(view.session));
+        return true;
+      },
+    });
+  }
+
+  private selectionOf(session: WorkbookSession | undefined): ResultSelection | undefined {
+    const selection = session?.selection;
+    const sheet = selection && session?.workbook.sheets[selection.sheet];
+    return sheet && selection ? { sheet: sheet.name, range: selection.range } : undefined;
+  }
+
+  openResultSession(path: string): WorkbookSession | undefined {
+    const focused = this.app.workspace.getActiveViewOfType(ExcelView)?.session;
+    if (focused?.path === path) return focused;
+    return this.openViews().find(view => view.session?.path === path)?.session;
+  }
+
+  currentResultSelection(path: string): ResultSelection | undefined {
+    return this.selectionOf(this.openResultSession(path));
+  }
+
+  async showWorkbookResult(file: TFile, mode: ResultMode, selection?: ResultSelection): Promise<void> {
+    if (this.unloading) return;
+    const request = ++this.resultRequest;
+    const selected = mode === 'aggregate' ? selection ?? this.currentResultSelection(file.path) : undefined;
+    const workspace = this.app.workspace;
+    try {
+      let leaf = workspace.getLeavesOfType(RESULT_VIEW_TYPE)[0];
+      if (this.openingResult) leaf = await this.openingResult;
+      else if (!leaf) {
+        const right = workspace.getRightLeaf(false);
+        if (!right) return;
+        const opening = this.openingResult = right.setViewState({ type: RESULT_VIEW_TYPE }).then(() => right);
+        try { leaf = await opening; } finally { this.openingResult = undefined; }
+      }
+      if (this.unloading || request !== this.resultRequest) return;
+      // A panel restored behind another tab stays deferred; load it first so its saved state cannot replace this request.
+      await leaf.loadIfDeferred();
+      if (this.unloading || request !== this.resultRequest) return;
+      await workspace.revealLeaf(leaf);
+      if (this.unloading || request !== this.resultRequest || !(leaf.view instanceof ExcelResultView)) return;
+      leaf.view.show(file, mode, selected);
+      if (mode === 'find') leaf.view.focusQuery();
+    } catch {
+      if (!this.unloading && request === this.resultRequest) new Notice(t('panel_cannot_read'));
+    }
+  }
+
+  async loadResultSource(path: string, signal: AbortSignal): Promise<ResultSource | undefined> {
+    signal.throwIfAborted();
+    const opened = this.openResultSession(path);
+    if (opened) return { session: opened, origin: { kind: 'open', sessionId: opened.sessionId } };
+    const snapshot = await this.readOnlySnapshot(path, signal, true);
+    signal.throwIfAborted();
+    const current = this.openResultSession(path);
+    if (current) return { session: current, origin: { kind: 'open', sessionId: current.sessionId } };
+    if (!snapshot) return undefined;
+    const { session, mtimeBefore, mtime } = snapshot;
+    return { session, origin: { kind: 'readonly', mtimeBefore, mtimeAfter: mtime, diskHash: session.diskHash } };
+  }
+
+  async openResultCell(path: string, origin: SearchOrigin, match: FindMatch, current: () => boolean): Promise<boolean> {
+    const file = this.app.vault.getAbstractFileByPath(path);
+    if (!current() || !(file instanceof TFile)) return false;
+    if (origin.kind === 'readonly' && (origin.mtimeBefore !== origin.mtimeAfter || origin.mtimeAfter !== file.stat.mtime)) return false;
+    await this.openInSpreadsheetView(file);
+    if (!current() || this.unloading || this.app.vault.getAbstractFileByPath(path) !== file) return false;
+    const view = this.openViews().find(item => item.session?.path === path);
+    const session = view?.session;
+    if (!view || !session || !mayNavigate(origin, { sessionId: session.sessionId, diskHash: session.diskHash, mtime: file.stat.mtime })) return false;
+    view.revealCell(match.sheet, match.row, lettersToCol(match.column));
+    return true;
   }
 
   /** The focused workbook; otherwise the last one looked at (a chat pane may hold focus), otherwise any open one. */
@@ -125,18 +253,24 @@ export default class ExcelHandsPlugin extends Plugin implements ViewHost {
   }
 
   private async loadReadOnly(path: string, signal?: AbortSignal): Promise<WorkbookSession | undefined> {
+    return (await this.readOnlySnapshot(path, signal))?.session;
+  }
+
+  private async readOnlySnapshot(path: string, signal?: AbortSignal, requireStableCache = false): Promise<ReadOnlySnapshot | undefined> {
     signal?.throwIfAborted();
     const file = this.app.vault.getAbstractFileByPath(path);
     if (!(file instanceof TFile) || file.extension.toLowerCase() !== 'xlsx') return undefined;
     const cached = this.readOnly.get(path);
-    if (cached && cached.mtime === file.stat.mtime) return cached.session;
+    if (cached && cached.mtime === file.stat.mtime && (!requireStableCache || cached.mtimeBefore === cached.mtime)) return cached;
+    const mtimeBefore = file.stat.mtime;
     const bytes = new Uint8Array(await this.app.vault.readBinary(file));
     signal?.throwIfAborted();
     const session = await WorkbookSession.load(path, bytes, await sha256Hex(bytes), `xl-ro-${Date.now().toString(36)}-${++this.counter}`, signal);
     signal?.throwIfAborted();
-    this.readOnly.set(path, { mtime: file.stat.mtime, session });
+    const snapshot = { mtime: file.stat.mtime, mtimeBefore, session };
+    this.readOnly.set(path, snapshot);
     if (this.readOnly.size > 5) this.readOnly.delete(this.readOnly.keys().next().value as string);
-    return session;
+    return snapshot;
   }
 
   private async reveal(path: string): Promise<void> {

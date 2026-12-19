@@ -16,6 +16,8 @@ Open Excel workbooks (`.xlsx`) in an Obsidian tab, edit cells, and save back to 
 - **Edit** by typing, double-clicking or pressing F2. A value that starts with `=` is a formula. Enter moves down, Tab moves right, Esc cancels. Delete clears the selection. Ctrl+Z and Ctrl+Y undo and redo.
 - **Copy and paste** with Ctrl+C and Ctrl+V. Ranges travel as tab-separated text, so they paste into Excel and other spreadsheets.
 - **Save** with Ctrl+S or the Save button.
+- **Find cells** from the `.xlsx` file menu, spreadsheet toolbar or pane menu. The right sidebar groups matches by sheet. Click a match to go to its cell.
+- **Aggregate selection** from the spreadsheet toolbar or pane menu. Pick grouping and value columns, a calculation, sort order and optional conditions. Copy either result as a Markdown table or insert it into the last note you opened in editing mode.
 
 ## Saving is careful
 

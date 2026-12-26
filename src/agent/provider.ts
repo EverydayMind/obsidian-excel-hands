@@ -1,10 +1,12 @@
 import { findCells } from '../find';
 import { MAX_COLS, lettersToCol } from '../xlsx/address';
-import { sheetDataExtent } from '../xlsx/model';
+import { groupColumns } from '../groupHint';
+import { type SheetData, sheetDataExtent } from '../xlsx/model';
 import { getLocale, translator, type Locale } from '../i18n/locale';
 import { DEFAULT_EXTRACT, type ExtractFormat, MAX_AGENT_CELLS, type ValueMode, extractRange, unknownColumns } from '../extract';
 import type { WorkbookSession } from '../session';
 import { type RangeRef, colToLetters, parseRange, rangeSize, rangeToA1 } from '../xlsx/address';
+import { headerRowText, leftOutText } from '../resultModel';
 import { AGGREGATE_FUNCTIONS, AGGREGATE_SORTS, AggregateError, type AggregateFunction, type AggregateSort, aggregateRange, toPercent } from '../aggregate';
 
 /**
@@ -163,15 +165,24 @@ export function createAgentProvider(host: AgentHostPort, options: { version: str
   const resultLength = (result: ToolResult) => [...result.content.map(c => c.text), ...(result.structuredContent ? [JSON.stringify(result.structuredContent)] : [])].join('\n').length;
 
   // The band is chosen from the result as it stands, which already holds the sheet's data extent.
-  function addFacts(result: ToolResult, text: string, field?: JsonObject): boolean {
+  function addFacts(result: ToolResult, text: string, field?: JsonObject, after?: string): boolean {
     const before = resultLength(result), oldText = result.content[0].text, oldStructured = result.structuredContent;
-    const split = oldText.indexOf('\n\n');
+    const split = after ? oldText.indexOf(after) + after.length : oldText.indexOf('\n\n');
     result.content[0].text = split < 0 ? `${oldText}\n${text}` : `${oldText.slice(0, split)}\n${text}${oldText.slice(split)}`;
     if (field && oldStructured) result.structuredContent = { ...oldStructured, ...field };
     if (resultLength(result) <= Math.min(40_000, before <= 8_000 ? 8_000 : 40_000)) return true;
     result.content[0].text = oldText;
     result.structuredContent = oldStructured;
     return false;
+  }
+
+  function addOtherSheets(result: ToolResult, session: WorkbookSession, sheet: string, extent: string): void {
+    const others = session.workbook.sheets.filter(s => s.name !== sheet);
+    if (!others.length) return;
+    const names = others.slice(0, 10).map(s => s.name.slice(0, 64));
+    const list = names.map(name => JSON.stringify(name)).join(', ');
+    const extra = others.length > 10 ? t('other_sheets_more', [others.length - 10]) : '';
+    addFacts(result, t('other_sheets', [list + extra]), { otherSheets: names }, extent);
   }
 
   function missingSheet(session: WorkbookSession, sheetName: string | undefined, key: 'agent_provider_48' | 'agent_provider_73'): ToolFailure {
@@ -242,7 +253,15 @@ export function createAgentProvider(host: AgentHostPort, options: { version: str
     return { data, text };
   }
 
-  function extractFor(session: WorkbookSession, sheetName: string | undefined, range: RangeRef, args: JsonObject, revisionNote?: string, sizing = false, includeFacts: boolean | { extent: RangeRef | undefined } = false): ToolResult {
+  /** Rows and columns past the last cell with data are only empty cells: thousands of them hide the table that was asked for. */
+  function withinData(sheet: SheetData | undefined, range: RangeRef, args: JsonObject): RangeRef {
+    const last = sheet && sheetDataExtent(sheet)?.end;
+    if (!last || range.start.row > last.row || range.start.col > last.col) return range;
+    const end = { row: Math.min(range.end.row, last.row), col: Array.isArray(args.columns) ? range.end.col : Math.min(range.end.col, last.col) };
+    return end.row === range.end.row && end.col === range.end.col ? range : { start: range.start, end };
+  }
+
+  function extractFor(session: WorkbookSession, sheetName: string | undefined, range: RangeRef, args: JsonObject, revisionNote?: string, sizing = false, includeFacts: boolean | { extent: RangeRef | undefined } = false, asked?: RangeRef): ToolResult {
     const sheet = session.sheetByName(sheetName);
     if (!sheet) throw missingSheet(session, sheetName, 'agent_provider_48');
     const size = rangeSize(range);
@@ -281,6 +300,7 @@ export function createAgentProvider(host: AgentHostPort, options: { version: str
         ...(extent ? { dataExtent: extent.data } : {}), cells: e.cells, valueMode: e.valueMode, formulaCells: e.formulaCells, uncalculated: e.uncalculated, unavailableFormulas: e.unavailableFormulas, columns: e.data.columns, rows: e.data.rows as Json },
       _meta: { 'dev.agentinterop/resource': { path: session.path } },
     };
+    if (extent) addOtherSheets(result, session, e.sheet, extent.text);
     if (!sizing && resultLength(result) > 40_000) {
       const fits = (row: number) => resultLength(extractFor(session, sheetName, { start: range.start, end: { row, col: range.end.col } }, args, revisionNote, true, known ?? false)) <= 40_000;
       const largest = (low: number, high: number) => {
@@ -297,6 +317,7 @@ export function createAgentProvider(host: AgentHostPort, options: { version: str
       throw new ToolFailure(fail('RANGE_TOO_LARGE', `${t('result_large')} ${best ? t('result_range', [suggestion]) : suggestion}`, true, { suggestion }));
     }
     if (!sizing && includeFacts) {
+      if (asked) addFacts(result, t('range_shown', [rangeToA1(asked), e.range]), { requestedRange: rangeToA1(asked) }, extent?.text);
       const errors: string[] = [];
       for (const [row, cells] of sheet.rows) if (row >= range.start.row && row <= range.end.row) {
         for (const [col, cell] of cells) if (col >= range.start.col && col <= range.end.col && cell.error) errors.push(`${colToLetters(col)}${row}`);
@@ -318,6 +339,9 @@ export function createAgentProvider(host: AgentHostPort, options: { version: str
       // A range with nothing merged, hidden or in error keeps its result unchanged.
       const anyFact = errors.length > 0 || (!!layout && (merges!.length > 0 || hiddenRows.length > 0 || hiddenColumns.length > 0));
       if (anyFact && !addFacts(result, `${summary}: ${JSON.stringify(facts)}`, { rangeFacts: facts })) addFacts(result, summary, { rangeFacts: counts });
+      // Below the cells: in the provider's instructions, far above them, the same advice goes unread.
+      const groups = e.valueMode === 'formulas' ? undefined : groupColumns(sheet, range);
+      if (groups) addFacts(result, t('group_hint', [groups.group, groups.value]), undefined, e.text);
     }
     return result;
   }
@@ -422,7 +446,8 @@ export function createAgentProvider(host: AgentHostPort, options: { version: str
           const { sheet, range } = rangeArgs(args ?? {});
           const session = await sessionFor(typeof args?.path === 'string' ? args.path : undefined, ctx);
           checkAbort(ctx);
-          return extractFor(session, sheet, range, args ?? {}, undefined, false, true);
+          const shown = withinData(session.sheetByName(sheet), range, args ?? {});
+          return extractFor(session, sheet, shown, args ?? {}, undefined, false, true, shown === range ? undefined : range);
         }
         if (name === 'find_cells') {
           const problems: string[] = [];
@@ -477,10 +502,14 @@ export function createAgentProvider(host: AgentHostPort, options: { version: str
             throw error;
           }
           const shownValue = (value: number | null) => value === null ? 'null' : result.valueFormat === 'percent' ? `${toPercent(value)}%` : String(value);
+          // An explicit mean of a rate column carries two series: the ratio of the sums and the plain mean, each under its own name.
+          const both = result.ratioOfSums && result.chart.series;
+          const tidy = (value: number | null) => value === null ? 'null' : result.valueFormat === 'percent' ? `${(value * 100).toFixed(1)}%` : String(Number(value.toPrecision(12)));
           const extent = extentInfo(sheetDataExtent(sheet), { path: session.path, sheet: sheet.name }, range, args, true);
           const lines = [
             t('agent_provider_74', [session.path, result.sheet, result.range, result.groupColumn, result.valueColumn ? `${result.valueColumn} ` : '', result.function, result.groupCount, result.truncated ? t('agent_provider_75', [result.groups.length]) : '']),
-            t('agent_provider_76', [result.validRows, result.totalRows, result.excludedRows ? t('agent_provider_77', [result.excludedRows]) : '', result.missingGroupRows ? t('agent_provider_78', [result.missingGroupRows]) : '', result.uncalculatedValues ? t('agent_provider_79', [result.uncalculatedValues]) : '']),
+            t('agent_provider_76', [result.validRows, result.totalRows, result.excludedRows ? t('agent_provider_77', [result.excludedRows]) : '', result.missingGroupRows ? t('agent_provider_78', [result.missingGroupRows]) : '', result.uncalculatedValues ? t('agent_provider_79', [result.uncalculatedValues]) : ''])
+              + (result.headerRow ? t('aggregate_header', [headerRowText(result)]) : '') + (result.leftOutTotalRows ? t('aggregate_total_rows', [leftOutText(result, t)]) : ''),
             ...(result.where ? [(() => {
               const w = result.where;
               const symbols = { eq: '=', ne: '≠', contains: t('where_contains'), gt: '>', gte: '≥', lt: '<', lte: '≤' };
@@ -488,19 +517,22 @@ export function createAgentProvider(host: AgentHostPort, options: { version: str
               const description = w.conditions.map(c => `${c.column} ${symbols[c.op]} ${['eq', 'ne', 'contains'].includes(c.op) ? JSON.stringify(c.value) : c.value}`).join(t('where_and'));
               const details = w.incomparableByCondition.map((count, i) => count ? `where[${i}] ${count}` : '').filter(Boolean).join(', ');
               const dateNote = w.date1904 && w.conditions.some(c => ['gt', 'gte', 'lt', 'lte'].includes(c.op) && /^\d{4}-\d{2}-\d{2}$/.test(c.value)) ? t('where_1904') : '';
-              return t('where_result', [description, w.checkedRows, w.matchedRows, w.mismatchedRows, w.incomparableRows]) + (details ? t('where_incomparable', [details]) : '') + dateNote;
+              const percentNote = (w.percentConditions ?? []).map(c => '\n' + t('where_fraction', [c.column, c.shown, c.stored, c.value, c.comparedAsPercent, c.fraction])).join('');
+              return t('where_result', [description, w.checkedRows, w.matchedRows, w.mismatchedRows, w.incomparableRows]) + (details ? t('where_incomparable', [details]) : '') + dateNote + percentNote;
             })()] : []),
             extent.text,
-            ...((result.function === 'sum' || result.function === 'count') ? [t('agent_provider_80', [result.function, shownValue(result.total ?? null)])] : result.overall != null ? [t('agent_provider_81', [result.function, shownValue(result.overall)])] : []),
+            ...((result.function === 'sum' || result.function === 'count') ? [t('agent_provider_80', [result.function, shownValue(result.total ?? null)])] : result.overall == null ? [] : both ? [t('result_ratio_overall', [both[0].name, tidy(result.overallRatioOfSums ?? null), both[1].name, tidy(result.overall)])] : [t('agent_provider_81', [result.function, shownValue(result.overall)])]),
             ...(result.function === 'sum' && result.total === null ? [t('result_empty_sum')] : []),
             ...(result.cachedFormulaValues ? [t('result_formula_cache', [result.cachedFormulaValues])] : []),
             ...(result.defaultPercentMean ? [t('result_percent_mean')] : []),
+            ...(result.function === 'ratio' && result.ratio ? [t('result_ratio', [result.valueColumn ?? '', result.ratio.numerator, result.ratio.denominator])] : []),
             ...(session.dirty ? [t('agent_provider_82')] : []),
-            ...result.groups.map(g => t('agent_provider_83', [g.group, shownValue(g.value), g.share !== undefined && g.share !== null ? ` (${(g.share * 100).toFixed(1)}%)` : '', g.changeRate !== undefined && g.changeRate !== null ? t('agent_provider_84', [(g.changeRate * 100).toFixed(1)]) : '', g.rows])),
+            ...result.groups.map((g, i) => both ? t('result_ratio_row', [g.group, both[0].name, tidy(result.ratioOfSums?.[i].value ?? null), both[1].name, tidy(g.value), g.rows]) : t('agent_provider_83', [g.group, shownValue(g.value), g.share !== undefined && g.share !== null ? ` (${(g.share * 100).toFixed(1)}%)` : '', g.changeRate !== undefined && g.changeRate !== null ? t('agent_provider_84', [(g.changeRate * 100).toFixed(1)]) : '', g.rows])),
           ];
           const response: ToolResult = { content: [{ type: 'text', text: lines.join('\n') }],
             structuredContent: { path: session.path, revision: session.revision, dirty: session.dirty, ...result, dataExtent: extent.data } as unknown as JsonObject,
             _meta: { 'dev.agentinterop/resource': { path: session.path } } };
+          addOtherSheets(response, session, sheet.name, extent.text);
           if (resultLength(response) > 40_000) return fail('RANGE_TOO_LARGE', `${t('result_large')} ${t('result_limit')}`, true, { suggestion: t('result_limit') });
           const duplicateLabels = result.groups.map(g => g.group).filter((label, i, all) => all.indexOf(label) !== i);
           if (duplicateLabels.length) {

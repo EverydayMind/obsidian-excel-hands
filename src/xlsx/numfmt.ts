@@ -1,3 +1,4 @@
+import { fixed } from '../exact';
 import { attr } from './xml';
 
 /** Built-in number formats that are not "General". Ids 14-22 are locale dates; they are shown in ISO style. */
@@ -127,7 +128,8 @@ function formatNumber(value: number, section: string, negativeHandled: boolean):
   const literals: string[] = [];
   fmt = fmt.replace(/"([^"]*)"/g, (_, lit: string) => { literals.push(lit); return `${MARK}${literals.length - 1}${MARK}`; });
   const percent = isPercentFormat(section, value) ? 1 : 0;
-  let n = Math.abs(value) * 100 ** Math.min(percent, 1);
+  const n = Math.abs(value) * 100 ** Math.min(percent, 1);
+  let scale = percent ? 100 : 1;
   const sci = /0(?:\.0+)?E[+-]0+/i.exec(fmt);
   const numMatch = /[#0?][#0?,]*(?:\.[#0?]+)?|\.[#0?]+/.exec(fmt.replace(new RegExp(MARKED, 'g'), m => ' '.repeat(m.length)));
   const raw = numMatch?.[0] ?? '';
@@ -138,14 +140,14 @@ function formatNumber(value: number, section: string, negativeHandled: boolean):
   const grouped = mainPart.includes(',');
   // Trailing commas scale by a thousand each.
   const scaleCommas = /,+$/.exec(mainPart)?.[0].length ?? 0;
-  if (scaleCommas && !raw.includes('.')) n /= 1000 ** scaleCommas;
+  if (scaleCommas && !raw.includes('.')) scale /= 1000 ** scaleCommas;
   let body: string;
   if (sci) {
     const exp = n === 0 ? 0 : Math.floor(Math.log10(n));
     const digits = (sci[0].split('E')[0].split('.')[1] ?? '').length;
     body = `${(n / 10 ** exp).toFixed(digits)}E${exp < 0 ? '-' : '+'}${pad(Math.abs(exp))}`;
   } else {
-    let [int, frac = ''] = n.toFixed(decimals).split('.');
+    let [int, frac = ''] = fixed(Math.abs(value), decimals, scale).split('.');
     const minInt = (mainPart.match(/0/g) ?? []).length;
     int = int.padStart(minInt, '0');
     if (int === '0' && minInt === 0 && frac) int = '';

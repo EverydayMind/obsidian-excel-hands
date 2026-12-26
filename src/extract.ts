@@ -1,6 +1,8 @@
 import { getLocale, translator, type Locale } from './i18n/locale';
 import { type RangeRef, colToLetters, lettersToCol, normalizeRange, rangeSize, rangeToA1 } from './xlsx/address';
 import { type Cell, type CellValue, type SheetData, displayText, getCell } from './xlsx/model';
+import { columnName, headerEnd, headerRow, rowList, totalRowsIn } from './tableBounds';
+import { sumOf } from './exact';
 
 export type ExtractFormat = 'markdown' | 'json' | 'tsv';
 export type ValueMode = 'values' | 'raw' | 'formulas';
@@ -42,7 +44,7 @@ export interface Extracted {
   text: string;
   /** Rough token count of `text`, for deciding whether a range is too big to send. */
   tokens: number;
-  data: { file: string; sheet: string; range: string; columns: string[]; rows: CellValue[][]; summary?: ColumnSummary[] };
+  data: { file: string; sheet: string; range: string; columns: string[]; rows: CellValue[][]; summary?: ColumnSummary[]; summaryLeftOutRows?: number[] };
 }
 
 export interface ColumnSummary { column: string; numbers: number; sum: number; min: number; max: number }
@@ -108,10 +110,19 @@ export function extractRange(file: string, sheet: SheetData, range: RangeRef, op
   const rows = (useHeader ? grid.slice(1) : grid).map(line => keep.map(i => line[i]));
   const a1 = rangeToA1(r);
   const data: Extracted['data'] = { file, sheet: sheet.name, range: a1, columns, rows };
+  let leftOut: number[] = [];
   if (options.summary) {
+    // The figures of the data. A total row counted among them would double the sum.
+    const names = useHeader ? headerRow(sheet, r) : r.start.row, end = useHeader ? headerEnd(sheet, r, names) : names;
+    const from = useHeader ? end + 1 : names;
+    leftOut = totalRowsIn(sheet, r, from);
+    if (leftOut.length) data.summaryLeftOutRows = leftOut.slice(0, 50);
+    const without = new Set(leftOut);
+    const counted = raw.filter((_, i) => r.start.row + i >= from && !without.has(r.start.row + i));
     data.summary = keep.map((i, k) => {
-      const nums = (useHeader ? raw.slice(1) : raw).map(line => line[i]).filter((v): v is number => typeof v === 'number');
-      return { column: columns[k], numbers: nums.length, sum: nums.reduce((a, b) => a + b, 0), min: nums.length ? Math.min(...nums) : 0, max: nums.length ? Math.max(...nums) : 0 };
+      const nums = counted.map(line => line[i]).filter((v): v is number => typeof v === 'number');
+      const column = end > r.start.row && columnName(sheet, r, names, end, r.start.col + i) || columns[k];
+      return { column, numbers: nums.length, sum: sumOf(nums), min: nums.length ? Math.min(...nums) : 0, max: nums.length ? Math.max(...nums) : 0 };
     }).filter(s => s.numbers > 0);
   }
   let text: string;
@@ -124,6 +135,7 @@ export function extractRange(file: string, sheet: SheetData, range: RangeRef, op
   }
   if (options.summary && options.format !== 'json') {
     const lines = (data.summary ?? []).map(s => t('extract_0', [s.column, s.numbers, s.sum, s.min, s.max]));
+    if (leftOut.length) lines.push(t('extract_total_rows', [rowList(leftOut, leftOut.length, t)]));
     text += t('extract_1', [rows.length, lines.length ? `\n${lines.join('\n')}` : '']);
   }
   return { file, sheet: sheet.name, range: a1, format: options.format, valueMode: options.valueMode, cells: size.cells,

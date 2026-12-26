@@ -2,6 +2,9 @@ import { getLocale, translator, type Locale } from './i18n/locale';
 import { type RangeRef, colToLetters, lettersToCol, normalizeRange, rangeSize, rangeToA1 } from './xlsx/address';
 import { type SheetData, displayText, getCell } from './xlsx/model';
 import { isPercentFormat, serialDateDay, showsCalendarDate } from './xlsx/numfmt';
+import { detectRatio } from './ratioOfSums';
+import { meanOf, minus, sumOf } from './exact';
+import { columnName, headerEnd, headerRow, isTotalLabel, numberIn as numeric, totalRowsIn } from './tableBounds';
 
 /**
  * Group-by over a sheet range, computed here so a model quotes totals instead of adding cells itself. Pure: reads the
@@ -17,29 +20,30 @@ export const MAX_AGGREGATE_CELLS = 200_000;
 
 export type WhereOp = 'eq' | 'ne' | 'contains' | 'gt' | 'gte' | 'lt' | 'lte';
 export interface WhereCondition { column: string; op: WhereOp; value: string }
+/** A size condition whose column shows percentages (31.0% is stored as 0.31) but whose value is a number above 1. */
+export interface PercentCondition { column: string; value: string; shown: string; stored: number; comparedAsPercent: number; fraction: number }
 export interface AggregateOptions { where?: unknown; date1904?: boolean; groupBy: string; value?: string; fn?: AggregateFunction; sort?: AggregateSort; limit?: number; header?: boolean }
 export interface AggregateGroup { group: string; rows: number; value: number | null; share?: number | null; change?: number | null; changeRate?: number | null }
 export interface AggregateResult {
-  where?: { conditions: WhereCondition[]; checkedRows: number; matchedRows: number; mismatchedRows: number; incomparableRows: number; incomparableByCondition: number[]; date1904?: true };
-  sheet: string; range: string; groupColumn: string; valueColumn?: string; function: AggregateFunction; sort: AggregateSort;
+  where?: { conditions: WhereCondition[]; checkedRows: number; matchedRows: number; mismatchedRows: number; incomparableRows: number; incomparableByCondition: number[]; date1904?: true; percentConditions?: PercentCondition[] };
+  sheet: string; range: string; groupColumn: string; valueColumn?: string; function: AggregateFunction | 'ratio'; sort: AggregateSort;
+  ratio?: { numerator: string; denominator: string }; ratioOfSums?: Array<{ group: string; value: number }>; overallRatioOfSums?: number;
+  /** Set only when the names of the columns stand below the first row of the range, or take two rows. */
+  headerRow?: number;
+  /** The second row of a header of two rows. */
+  headerEndRow?: number;
+  /** Rows that hold the total of others and are not counted: the first 50, and their number where there are more. */
+  leftOutTotalRows?: number[];
+  leftOutTotalRowCount?: number;
   totalRows: number; validRows: number; excludedRows: number; missingGroupRows: number; uncalculatedValues: number;
   formulaCells: number; cachedFormulaValues: number; nonNumericValues: number; valueFormat?: 'percent'; defaultPercentMean?: boolean;
-  groupCount: number; truncated: boolean; total?: number | null; overall?: number | null; groups: AggregateGroup[]; chart: { labels: string[]; values: Array<number | null>; unit?: string };
+  groupCount: number; truncated: boolean; total?: number | null; overall?: number | null; groups: AggregateGroup[]; chart: { labels: string[]; values?: Array<number | null>; series?: Array<{ name: string; values: Array<number | null> }>; unit?: string };
 }
 
 export class AggregateError extends Error {
   constructor(message: string, public problems: string[] = [message]) { super(message); }
 }
 
-function numeric(value: unknown): number | null {
-  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
-  if (typeof value !== 'string') return null;
-  let s = value.trim();
-  if (/^[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?$/.test(s)) s = s.replace(/,/g, '');
-  if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(s)) return null;
-  const n = Number(s);
-  return Number.isFinite(n) ? n : null;
-}
 function isoDay(value: string): number | null {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
   const [year, month, day] = value.split('-').map(Number);
@@ -49,7 +53,7 @@ function isoDay(value: string): number | null {
 const operators: WhereOp[] = ['eq', 'ne', 'contains', 'gt', 'gte', 'lt', 'lte'];
 const median = (values: number[]) => {
   const sorted = [...values].sort((a, b) => a - b), mid = (sorted.length - 1) / 2;
-  return (sorted[Math.floor(mid)] + sorted[Math.ceil(mid)]) / 2;
+  return Number.isInteger(mid) ? sorted[mid] : meanOf([sorted[mid - 0.5], sorted[mid + 0.5]]);
 };
 const finite = (n: number) => Number.isFinite(n) ? n : null;
 /** Stored ratio as a percentage, without binary noise (0.07 * 100 is 7.000000000000001). */
@@ -98,17 +102,26 @@ export function aggregateRange(sheet: SheetData, input: RangeRef, options: Aggre
     });
   }
   if (problems.length) throw new AggregateError(problems.join('\n'), problems);
-  const header = options.header ?? true, first = header ? range.start.row + 1 : range.start.row;
-  const name = (col: number) => header ? displayText(getCell(sheet, range.start.row, col)).trim() || colToLetters(col) : colToLetters(col);
+  const conditionColumns = conditions.map(condition => lettersToCol(condition.column));
+  const header = options.header ?? true;
+  const names = header ? headerRow(sheet, range, [gc, ...(vc === undefined ? [] : [vc]), ...conditionColumns]) : range.start.row;
+  const headEnd = header ? headerEnd(sheet, range, names, gc) : names;
+  const first = header ? headEnd + 1 : names;
+  const name = (col: number) => header && columnName(sheet, range, names, headEnd, col) || colToLetters(col);
+  // Someone who asks for the total rows by their label gets them. One letter is a search for a part of a name.
+  const asked = conditions.some(({ op, value }) => (op === 'eq' || op === 'contains' && value.length > 1) && isTotalLabel(value));
+  const leftOut = asked ? [] : totalRowsIn(sheet, range, first), leftOutRows = new Set(leftOut);
   const groups = new Map<string, { values: number[]; rows: number }>();
+  const countedRows: Array<{ row: number; group: string }> = [];
   let totalRows = 0, excluded = 0, missingGroup = 0, uncalculated = 0, formulaCells = 0, cachedFormulaValues = 0, nonNumericValues = 0, percent = 0, ordinary = 0;
   let matchedRows = 0, mismatchedRows = 0, incomparableRows = 0;
   const incomparableByCondition = conditions.map(() => 0);
-  const conditionColumns = conditions.map(condition => lettersToCol(condition.column));
+  const percentCells = conditions.map((): { percent?: { shown: string; stored: number }; plain: boolean } => ({ plain: false }));
   for (let row = first; row <= range.end.row; row++) {
     const groupCell = getCell(sheet, row, gc), valueCell = vc === undefined ? undefined : getCell(sheet, row, vc);
     // Fully blank rows inside the range are padding, not data.
     if (!groupCell && (vc === undefined || !valueCell) && !conditionColumns.some(col => getCell(sheet, row, col))) continue;
+    if (leftOutRows.has(row)) continue;
     totalRows++;
     if (options.where !== undefined) {
       const outcomes = conditions.map((condition, i) => {
@@ -130,7 +143,11 @@ export function aggregateRange(sheet: SheetData, input: RangeRef, options: Aggre
                 const match = /^(\d{4}-\d{2}-\d{2})(?:[T ](?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-](?:[01]\d|2[0-3]):?[0-5]\d)?)?$/.exec(cell.value.trim());
                 if (match) actual = isoDay(match[1]);
               }
-            } else actual = numeric(cell.value);
+            } else {
+              actual = numeric(cell.value);
+              if (actual !== null && cell.fmt && isPercentFormat(cell.fmt, actual)) percentCells[i].percent ??= { shown: text, stored: Number(actual.toPrecision(4)) };
+              else if (actual) percentCells[i].plain = true;
+            }
             const expected = date ?? numeric(value);
             if (actual !== null && expected !== null) outcome = op === 'gt' ? actual > expected : op === 'gte' ? actual >= expected : op === 'lt' ? actual < expected : actual <= expected;
           }
@@ -155,6 +172,7 @@ export function aggregateRange(sheet: SheetData, input: RangeRef, options: Aggre
     let group = groups.get(key);
     if (!group) groups.set(key, group = { values: [], rows: 0 });
     group.rows++;
+    countedRows.push({ row, group: key });
     if (value !== null) {
       group.values.push(value);
       if (fn !== 'count' && valueCell?.formula !== undefined) cachedFormulaValues++;
@@ -164,31 +182,55 @@ export function aggregateRange(sheet: SheetData, input: RangeRef, options: Aggre
       }
     }
   }
+  const percentConditions = conditions.flatMap(({ column, value }, i) => {
+    const { percent: example, plain } = percentCells[i], given = numeric(value) ?? 0;
+    return example && !plain && Math.abs(given) > 1
+      ? [{ column, value, ...example, comparedAsPercent: toPercent(given), fraction: Number((given / 100).toPrecision(12)) }] : [];
+  });
   if (percent && ordinary) throw new AggregateError(t('result_mixed_percent', [percent, ordinary]));
   const defaultPercentMean = !!percent && options.fn === undefined;
+  const ratio = vc !== undefined && (defaultPercentMean || options.fn === 'mean') ? detectRatio(sheet, vc, countedRows) : undefined;
   if (defaultPercentMean) fn = 'mean';
-  const reduce = ({ values, rows }: { values: number[]; rows: number }) => fn === 'count' ? rows : fn === 'sum' ? values.reduce((a, b) => a + b, 0) :
-    fn === 'mean' ? values.reduce((m, v, i) => m + (v - m) / (i + 1), 0) : fn === 'min' ? values.reduce((a, b) => Math.min(a, b), Infinity) :
+  const reduce = ({ values, rows }: { values: number[]; rows: number }) => fn === 'count' ? rows : fn === 'sum' ? sumOf(values) :
+    fn === 'mean' ? meanOf(values) : fn === 'min' ? values.reduce((a, b) => Math.min(a, b), Infinity) :
       fn === 'max' ? values.reduce((a, b) => Math.max(a, b), -Infinity) : median(values);
-  const raw = [...groups].map(([key, group]) => ({ group: label(key), rows: group.rows, value: reduce(group) }));
-  const additive = fn === 'sum' || fn === 'count', total = additive ? raw.reduce((a, g) => a + g.value, 0) : undefined;
-  const values = additive ? [] : [...groups.values()].flatMap(group => group.values);
-  const overall = additive ? undefined : values.length ? finite(reduce({ values, rows: values.length })) : null;
+  const raw = [...groups].map(([key, group]) => ({ group: label(key), rows: group.rows, value: reduce(group), key }));
+  const ratioValues = ratio && [...groups.keys()].map(key => {
+    const sum = ratio.totals.get(key)!;
+    return sum.numerator / sum.denominator;
+  });
+  if (ratio && defaultPercentMean && ratioValues) raw.forEach((group, i) => { group.value = ratioValues[i]; });
+  // From the values and not from the sums of the groups, which hold no more than fifteen or sixteen digits.
+  const values = [...groups.values()].flatMap(group => group.values), rows = raw.reduce((sum, group) => sum + group.rows, 0);
+  const additive = fn === 'sum' || fn === 'count', total = additive ? reduce({ values, rows }) : undefined;
+  const overall = additive ? undefined : values.length ? finite(reduce({ values, rows })) : null;
   if (sort === 'desc') raw.sort((a, b) => b.value - a.value || a.group.localeCompare(b.group));
   else if (sort === 'asc') raw.sort((a, b) => a.value - b.value || a.group.localeCompare(b.group));
   else if (sort === 'label') raw.sort((a, b) => a.group.localeCompare(b.group, undefined, { numeric: true }));
   const list: AggregateGroup[] = raw.map((g, i) => {
     const prev = raw[i - 1];
     return { group: g.group, rows: g.rows, value: finite(g.value), ...(additive ? { share: total ? finite(g.value / total) : null } : {}),
-      ...(sort === 'label' || sort === 'original' ? { change: prev ? finite(g.value - prev.value) : null,
-        changeRate: prev && prev.value !== 0 ? finite((g.value - prev.value) / Math.abs(prev.value)) : null } : {}) };
+      ...(sort === 'label' || sort === 'original' ? { change: prev ? finite(minus(g.value, prev.value)) : null,
+        changeRate: prev && prev.value !== 0 ? finite(minus(g.value, prev.value) / Math.abs(prev.value)) : null } : {}) };
   });
   const shown = list.slice(0, limit);
-  return { sheet: sheet.name, range: rangeToA1(range), groupColumn: name(gc), ...(vc === undefined ? {} : { valueColumn: name(vc) }), function: fn, sort,
-    ...(options.where === undefined ? {} : { where: { conditions, checkedRows: totalRows, matchedRows, mismatchedRows, incomparableRows, incomparableByCondition, ...(options.date1904 ? { date1904: true as const } : {}) } }),
+  const chartValue = (value: number | null) => value === null ? null : percent ? toPercent(value) : value;
+  // An explicit mean of a rate column: the ratio of the sums goes beside it, in the unit of the column.
+  const sideBySide = ratio && options.fn === 'mean' ? raw.slice(0, limit).map(g => { const sum = ratio.totals.get(g.key)!; return sum.numerator / sum.denominator * (percent ? 1 : ratio.scale); }) : undefined;
+  const ofAll = (part: 'numerator' | 'denominator') => ratio ? sumOf([...ratio.totals.values()].map(sum => sum[part])) : 0;
+  const sums = ratio && { numerator: ofAll('numerator'), denominator: ofAll('denominator') };
+  const overallRatio = ratio && sums?.denominator ? finite(sums.numerator / sums.denominator * (percent ? 1 : ratio.scale)) : null;
+  const means = shown.map(g => chartValue(g.value));
+  return { sheet: sheet.name, range: rangeToA1(range), groupColumn: name(gc), ...(vc === undefined ? {} : { valueColumn: name(vc) }), function: ratio && defaultPercentMean ? 'ratio' : fn, sort,
+    ...(ratio ? { ratio: { numerator: name(ratio.numerator), denominator: name(ratio.denominator) } } : {}),
+    ...(ratio && sideBySide ? { ratioOfSums: raw.slice(0, limit).map((g, i) => ({ group: g.group, value: sideBySide[i] })), ...(overallRatio === null ? {} : { overallRatioOfSums: overallRatio }) } : {}),
+    ...(options.where === undefined ? {} : { where: { conditions, checkedRows: totalRows, matchedRows, mismatchedRows, incomparableRows, incomparableByCondition, ...(options.date1904 ? { date1904: true as const } : {}), ...(percentConditions.length ? { percentConditions } : {}) } }),
+    ...(names === range.start.row && headEnd === names ? {} : { headerRow: names }), ...(headEnd === names ? {} : { headerEndRow: headEnd }), ...(leftOut.length ? { leftOutTotalRows: leftOut.slice(0, 50), ...(leftOut.length > 50 ? { leftOutTotalRowCount: leftOut.length } : {}) } : {}),
     totalRows, validRows: (options.where === undefined ? totalRows : matchedRows) - excluded - missingGroup, excludedRows: excluded, missingGroupRows: missingGroup, uncalculatedValues: uncalculated, formulaCells, cachedFormulaValues, nonNumericValues,
-    ...(percent ? { valueFormat: 'percent' as const } : {}), ...(defaultPercentMean ? { defaultPercentMean: true } : {}),
+    ...(percent ? { valueFormat: 'percent' as const } : {}), ...(defaultPercentMean && !ratio ? { defaultPercentMean: true } : {}),
     groupCount: list.length, truncated: list.length > shown.length, ...(total === undefined ? {} : { total: fn === 'sum' && !raw.length ? null : finite(total) }),
-    ...(overall === undefined ? {} : { overall }),
-    groups: shown, chart: { labels: shown.map(g => g.group), values: shown.map(g => g.value === null ? null : percent ? toPercent(g.value) : g.value), ...(percent ? { unit: '%' } : {}) } };
+    ...(ratio && defaultPercentMean ? { overall: overallRatio } : overall === undefined ? {} : { overall }),
+    groups: shown, chart: { labels: shown.map(g => g.group), ...(ratio && sideBySide && vc !== undefined ? { series: [
+      { name: t('result_ratio_series', [name(vc), name(ratio.numerator), name(ratio.denominator)]), values: sideBySide.map(chartValue) },
+      { name: t('result_mean_series', [name(vc)]), values: means }] } : { values: means }), ...(percent ? { unit: '%' } : {}) } };
 }

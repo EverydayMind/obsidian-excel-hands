@@ -9,6 +9,7 @@
 | lie | 3.3.0 | MIT | https://github.com/calvinmetcalf/lie |
 | immediate | 3.0.6 | MIT | https://github.com/calvinmetcalf/immediate |
 | setimmediate | 1.0.5 | MIT | https://github.com/YuzuJS/setImmediate |
+| decimal.js | 10.6.0 | MIT | https://github.com/MikeMcl/decimal.js |
 
 pako, lie, immediate and setimmediate come with JSZip.
 

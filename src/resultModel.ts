@@ -1,6 +1,7 @@
 import { findCells } from './find';
 import { AggregateError, MAX_AGGREGATE_CELLS, toPercent, type AggregateFunction, type AggregateOptions, type AggregateResult, type WhereCondition } from './aggregate';
 import { translator, type Locale } from './i18n/locale';
+import { columnName, headerEnd, headerRow, rowList } from './tableBounds';
 import { colToLetters, lettersToCol, normalizeRange, rangeSize, type CellRef, type RangeRef } from './xlsx/address';
 import { displayText, getCell, type SheetData } from './xlsx/model';
 import type { GridLayout } from './xlsx/sheetLayout';
@@ -50,8 +51,12 @@ export function findPresentation(result: FindSummary, locale: Locale) {
 }
 
 export const calculationLabels = {
-  count: 'panel_count', sum: 'panel_sum', mean: 'panel_mean', min: 'panel_min', max: 'panel_max', median: 'panel_median',
+  count: 'panel_count', sum: 'panel_sum', mean: 'panel_mean', min: 'panel_min', max: 'panel_max', median: 'panel_median', ratio: 'panel_ratio',
 } as const;
+
+export const headerRowText = ({ headerRow, headerEndRow }: AggregateResult) => headerEndRow ? `${headerRow}-${headerEndRow}` : String(headerRow);
+export const leftOutText = ({ leftOutTotalRows = [], leftOutTotalRowCount }: AggregateResult, say: ReturnType<typeof translator>) =>
+  rowList(leftOutTotalRows, leftOutTotalRowCount ?? leftOutTotalRows.length, say);
 
 export function aggregatePresentation(result: AggregateResult, locale: Locale) {
   const say = translator(locale);
@@ -68,6 +73,8 @@ export function aggregatePresentation(result: AggregateResult, locale: Locale) {
   if (result.excludedRows || result.missingGroupRows) {
     facts.push(say('panel_excluded_rows', [result.nonNumericValues, result.missingGroupRows, result.uncalculatedValues]));
   }
+  if (result.headerRow) facts.push(say('panel_header_row', [headerRowText(result)]));
+  if (result.leftOutTotalRows) facts.push(say('panel_total_rows', [leftOutText(result, say)]));
   if (result.where) {
     const where = result.where;
     facts.push(say('panel_where_facts', [where.matchedRows, where.mismatchedRows, where.incomparableRows]));
@@ -104,9 +111,11 @@ const isOrdered = (op: WhereCondition['op']) => op === 'gt' || op === 'gte' || o
 export function columnChoices(sheet: SheetData, input: RangeRef, header: boolean): Array<{ value: string; label: string }> {
   const range = normalizeRange(input);
   const choices: Array<{ value: string; label: string }> = [];
+  // The names that the result will use.
+  const names = headerRow(sheet, range), end = headerEnd(sheet, range, names);
   for (let col = range.start.col; col <= range.end.col; col++) {
     const value = colToLetters(col);
-    const title = header ? displayText(getCell(sheet, range.start.row, col)).trim() : '';
+    const title = header ? columnName(sheet, range, names, end, col) : '';
     choices.push({ value, label: title ? `${title} (${value})` : value });
   }
   return choices;

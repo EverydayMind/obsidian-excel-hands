@@ -1,6 +1,6 @@
 {
   "name": "obsidian-excel-hands",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "View and edit Excel (.xlsx) workbooks in a tab, save only the cells you changed, and hand a selected range to Markdown or an AI agent.",
   "main": "main.js",
   "private": true,
@@ -19,6 +19,7 @@
     "check:reproducible": "node scripts/check-reproducible-build.mjs"
   },
   "dependencies": {
+    "decimal.js": "10.6.0",
     "jszip": "3.10.2"
   },
   "devDependencies": {

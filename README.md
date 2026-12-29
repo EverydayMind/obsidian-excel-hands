@@ -55,7 +55,7 @@ Excel Hands works on its own. With [Verbex](https://github.com/EverydayMind/obsi
 
 - **The agent can only read.** It cannot change cells or save. Totals and shares are calculated by Excel Hands, not by the model, in decimal numbers and right to the last digit.
 - The agent sees your unsaved edits, and each tool result says when it includes them.
-- One read covers at most 5,000 cells. `aggregate_range` and `find_cells` work over larger ranges and send only the result.
+- The agent does not need to know how large a table is: a read without a range returns the whole area that holds data. One read covers at most 5,000 cells; for more, the agent is told which range to start with. `aggregate_range` and `find_cells` work over larger ranges and send only the result.
 - Total and subtotal rows of a table are left out of the calculation and named, so nothing is counted twice. A column of rates that is one column divided by another is aggregated as the ratio of their sums.
 - Reads and totals also say where the sheet's data lies, whether the requested range covers all of it, and which other sheets the workbook has.
 - After installing or updating Excel Hands, approve its tools in Verbex under **Settings › Tool management › Tool approval**. Verbex offers the tools to the model only after that.

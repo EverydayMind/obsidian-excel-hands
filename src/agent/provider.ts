@@ -66,7 +66,7 @@ function createDefinitions(locale: Locale) {
       name: 'read_range', title: t('agent_provider_16'),
       description: t('agent_provider_17', [MAX_AGENT_CELLS]),
       inputSchema: {
-        type: 'object', additionalProperties: false, required: ['range'],
+        type: 'object', additionalProperties: false,
         properties: {
           path: PATH,
           sheet: { type: 'string', minLength: 1, maxLength: 64, description: t('agent_provider_18') },
@@ -443,11 +443,15 @@ export function createAgentProvider(host: AgentHostPort, options: { version: str
         if (name === 'list_workbooks') return await listWorkbooks();
         if (name === 'get_selection') return await getSelection(args ?? {}, ctx);
         if (name === 'read_range') {
-          const { sheet, range } = rangeArgs(args ?? {});
+          // A caller who does not know the size of a table guesses a range, and the columns past the guess are missed.
+          const given = args?.range === undefined ? undefined : rangeArgs(args);
+          const sheetName = given ? given.sheet : typeof args?.sheet === 'string' ? args.sheet : undefined;
           const session = await sessionFor(typeof args?.path === 'string' ? args.path : undefined, ctx);
           checkAbort(ctx);
-          const shown = withinData(session.sheetByName(sheet), range, args ?? {});
-          return extractFor(session, sheet, shown, args ?? {}, undefined, false, true, shown === range ? undefined : range);
+          const sheet = session.sheetByName(sheetName);
+          if (!given) return extractFor(session, sheetName, (sheet && sheetDataExtent(sheet)) ?? { start: { row: 1, col: 1 }, end: { row: 1, col: 1 } }, args ?? {}, undefined, false, true);
+          const shown = withinData(sheet, given.range, args ?? {});
+          return extractFor(session, sheetName, shown, args ?? {}, undefined, false, true, shown === given.range ? undefined : given.range);
         }
         if (name === 'find_cells') {
           const problems: string[] = [];

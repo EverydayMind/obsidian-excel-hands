@@ -55,7 +55,7 @@ export const messages = {
   "agent_provider_16": { ko: "엑셀 셀 범위 읽기", en: "Read an Excel cell range" },
   "agent_provider_17": { ko: "워크북의 셀 범위를 표로 읽는다. 빈 셀도 자리를 유지한다. 한 번에 최대 {0}셀이며 넘으면 거절하므로 범위를 나눠 부른다. 수식 셀을 values로 읽었을 때 uncalculated가 0이 아니면 계산 결과가 파일에 저장되어 있지 않다는 뜻이다.", en: "Read a workbook cell range as a table, preserving empty cell positions. Each call accepts at most {0} cells and rejects larger ranges; split them across calls. When reading formula cells with values, a nonzero uncalculated count means the file has no stored calculation results." },
   "agent_provider_18": { ko: "시트 이름. 생략하면 range의 시트 접두어(Sheet1!A1:B2), 그것도 없으면 사람이 보고 있는 시트.", en: "Sheet name. If omitted, use the sheet prefix in range (Sheet1!A1:B2), or otherwise the sheet the person is viewing." },
-  "agent_provider_19": { ko: "A1 표기. 예: B2:F20, Sheet1!A1:D4. 열 전체는 지원하지 않는다.", en: "A1 notation, e.g. B2:F20 or Sheet1!A1:D4. Entire columns are not supported." },
+  "agent_provider_19": { ko: "A1 표기. 예: B2:F20, Sheet1!A1:D4. 생략하면 시트에서 데이터가 있는 범위 전체. 크기를 모르면 생략한다.", en: "A1 notation, e.g. B2:F20 or Sheet1!A1:D4. If omitted, the whole range of the sheet that holds data. Omit it when you do not know the size." },
   "agent_provider_20": { ko: "범위의 첫 행을 열 이름으로 쓸지. 기본값 true.", en: "Use the first row of the range as column names. Default: true." },
   "agent_provider_21": { ko: "읽기", en: "read" },
   "agent_provider_22": { ko: "셀", en: "cell" },

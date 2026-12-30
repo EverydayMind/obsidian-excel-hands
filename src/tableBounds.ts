@@ -88,9 +88,18 @@ export function totalRowsIn(sheet: SheetData, range: RangeRef, from: number): nu
   const labels = new Map<number, string>();
   for (let i = 0; i < height; i++) { const text = label(from + i); if (text !== undefined) labels.set(i, text); }
   if (!labels.size) return [];
+  // A label merged over several rows, such as the amount and the share of the total, is that of all of them.
+  const under = new Set<number>(), covered = new Map<number, number[]>();
+  for (const { start, end } of sheet.layout?.merges.ranges ?? []) {
+    const top = start.row - from;
+    if (end.row === start.row || !labels.has(top) || start.col < range.start.col || start.col > range.end.col || !isTotalLabel(shown(sheet, start.row, start.col))) continue;
+    const rows = covered.get(top) ?? [];
+    for (let i = top + 1; i <= Math.min(end.row - from, height - 1); i++) if (!labels.has(i) && !under.has(i)) { under.add(i); rows.push(i); }
+    covered.set(top, rows);
+  }
   // Sums and counts of the rows before each row, so that a block is one subtraction.
   const sums = new Map<number, { sum: Float64Array; count: Uint32Array; digits: number }>();
-  for (let i = 0; i < height; i++) if (!labels.has(i)) for (const col of columns(sheet, from + i, range)) {
+  for (let i = 0; i < height; i++) if (!labels.has(i) && !under.has(i)) for (const col of columns(sheet, from + i, range)) {
     const n = numberAt(sheet, from + i, col);
     if (n === null) continue;
     let own = sums.get(col);
@@ -105,8 +114,9 @@ export function totalRowsIn(sheet: SheetData, range: RangeRef, from: number): nu
     const starts = [...at.slice(Math.max(0, k - BLOCKS), k).reverse().map(b => b + 1), 0];
     const ends = [...at.slice(k + 1, k + 1 + BLOCKS), height];
     const blocks = [[0, height], ...starts.map(start => [start, i]), ...ends.map(end => [i + 1, end])];
-    return columns(sheet, from + i, range).some(col => {
-      const cell = getCell(sheet, from + i, col), own = sums.get(col), value = numberIn(cell?.value);
+    // The share may stand above the amount, so each row under the label is looked at.
+    return [i, ...(covered.get(i) ?? [])].some(line => columns(sheet, from + line, range).some(col => {
+      const cell = getCell(sheet, from + line, col), own = sums.get(col), value = numberIn(cell?.value);
       if (items && /^=?\s*(?:SUM|SUBTOTAL|AGGREGATE)\(/i.test(cell?.formula ?? '')) return true;
       if (value === null || !own) return false;
       const near = { up: true, down: true, all: true };
@@ -118,18 +128,20 @@ export function totalRowsIn(sheet: SheetData, range: RangeRef, from: number): nu
         near[side] = false;
         return same(value, own.sum[end] - own.sum[start], loose ? { count, digits: own.digits } : undefined);
       });
-    });
+    }));
   }));
   // A grand total over subtotals whose items are not listed.
   for (const [i, text] of labels) if (!found.has(i) && GRAND_TOTAL.test(text.trim())) {
     const rest = [...at.filter(k => k !== i && !found.has(k))];
-    const matches = columns(sheet, from + i, range).some(col => {
-      const value = numberAt(sheet, from + i, col), own = sums.get(col);
-      const others = rest.map(k => numberAt(sheet, from + k, col)).filter(n => n !== null);
+    // Of labels that cover the share and the amount, the lines that stand at the same place are compared.
+    const matches = [i, ...(covered.get(i) ?? [])].some((line, at) => columns(sheet, from + line, range).some(col => {
+      const value = numberAt(sheet, from + line, col), own = sums.get(col);
+      const others = rest.map(k => numberAt(sheet, from + (at ? covered.get(k)?.[at - 1] ?? k : k), col)).filter(n => n !== null);
       return value !== null && others.length > 0 && same(value, others.reduce((a, b) => a + b, own?.sum[height] ?? 0));
-    });
+    }));
     if (matches) found.add(i);
   }
+  for (const [top, rows] of covered) if (found.has(top)) for (const i of rows) found.add(i);
   return [...found].sort((a, b) => a - b).map(i => from + i);
 }
 

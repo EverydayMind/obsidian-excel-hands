@@ -25,6 +25,8 @@ export const tidy = (value: number): number => {
 };
 export const sumOf = (values: readonly number[]): number => tidy(total(values).toNumber());
 export const meanOf = (values: readonly number[]): number => tidy(new Decimal(total(values)).div(values.length).toNumber());
+export const divided = (value: number, by: number): number => tidy(new Decimal(value).div(by).toNumber());
+export const multiplied = (value: number, by: number): number => tidy(new Decimal(value).times(by).toNumber());
 export const minus = (a: number, b: number): number => tidy(new Decimal(a).minus(b).toNumber());
 /** Half away from zero, as Excel shows it. `scale` multiplies first: 100 for a percentage, 0.001 for thousands. */
 export const fixed = (value: number, decimals: number, scale = 1): string => new Decimal(tidy(value)).times(scale).toFixed(decimals);

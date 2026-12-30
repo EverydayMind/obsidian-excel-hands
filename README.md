@@ -25,6 +25,7 @@ Open Excel workbooks (`.xlsx`) in an Obsidian tab, edit cells, and save back to 
 - **A backup before every save.** The previous file goes to a backups folder (see [Privacy](#privacy)). The newest backups of each file are kept, 10 by default.
 - **External changes are not overwritten.** If the file changed on disk since you opened it (for example, Excel or a sync tool saved it), Excel Hands refuses to save and tells you.
 - **The result is checked.** After writing, the file is read back and compared with what was intended.
+- **You can keep typing.** What you type while a save is running stays unsaved and goes into the file with the next save.
 - **New cells take the row or column format**, as in Excel. Cells hidden under a merged area are never written.
 - Formulas you type are saved without a result. Excel calculates them when it opens the file, and may ask whether to save when you close it.
 
@@ -57,6 +58,7 @@ Excel Hands works on its own. With [Verbex](https://github.com/EverydayMind/obsi
 - The agent sees your unsaved edits, and each tool result says when it includes them.
 - The agent does not need to know how large a table is: a read without a range returns the whole area that holds data. One read covers at most 5,000 cells; for more, the agent is told which range to start with. `aggregate_range` and `find_cells` work over larger ranges and send only the result.
 - Total and subtotal rows of a table are left out of the calculation and named, so nothing is counted twice. A column of rates that is one column divided by another is aggregated as the ratio of their sums.
+- A group whose label is merged over several rows is counted with all of its rows. When a number format shows a column in thousands or millions, the agent is told, and totals come in the stored numbers and in the unit on screen.
 - Reads and totals also say where the sheet's data lies, whether the requested range covers all of it, and which other sheets the workbook has.
 - After installing or updating Excel Hands, approve its tools in Verbex under **Settings › Tool management › Tool approval**. Verbex offers the tools to the model only after that.
 

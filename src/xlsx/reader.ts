@@ -123,33 +123,34 @@ function sharedStrings(xml: string | undefined): string[] {
   return out;
 }
 
-function parseCellXml(openTag: string, inner: string, strings: string[], formats?: Map<number, string>, withLayout = true): Cell | undefined {
+function parseCellXml(openTag: string, inner: string, strings: string[], formats?: Map<number, string>, withLayout = true, date1904 = false): Cell | undefined {
   const type = attr(openTag, 't') ?? 'n';
   const f = /<f\b[^>]*?(?:\/>|>([\s\S]*?)<\/f>)/.exec(inner);
   const formula = f ? decodeXml(f[1] ?? '') : undefined;
-  const v = /<v\b[^>]*?(?:\/>|>([\s\S]*?)<\/v>)/.exec(inner)?.[1];
+  const stored = /<v\b[^>]*?(?:\/>|>([\s\S]*?)<\/v>)/.exec(inner);
+  const raw = stored ? decodeXml(stored[1] ?? '') : undefined;
   let value: Cell['value'] = null, error = false;
   if (type === 'inlineStr') {
     value = '';
     for (const t of inner.matchAll(/<t\b[^>]*?(?:\/>|>([\s\S]*?)<\/t>)/g)) value += decodeXml(t[1] ?? '');
-  } else if (v !== undefined) {
-    const raw = decodeXml(v);
+  } else if (raw !== undefined && (type === 'str' || raw.trim() !== '')) {
+    // An empty <v> is a result only for text (="" shows nothing). Programs that do not calculate write one behind each formula.
     if (type === 's') value = strings[Number(raw)] ?? '';
     else if (type === 'str' || type === 'd') value = raw;
     else if (type === 'b') value = raw === '1';
     else if (type === 'e') { value = raw; error = true; }
-    else { const n = Number(raw); value = raw !== '' && Number.isFinite(n) ? n : raw; }
+    else { const n = Number(raw); value = Number.isFinite(n) ? n : raw; }
   }
   if (value === null && formula === undefined) return undefined;
   const rawStyle = attr(openTag, 's');
   const fmt = rawStyle === undefined ? undefined : formats?.get(Number(rawStyle));
-  const cell: Cell = { value, ...(formula === undefined ? {} : { formula }), ...(error ? { error } : {}), ...(fmt && typeof value === 'number' ? { fmt } : {}) };
+  const cell: Cell = { value, ...(formula === undefined ? {} : { formula }), ...(error ? { error } : {}), ...(fmt && typeof value === 'number' ? { fmt, ...(date1904 ? { date1904 } : {}) } : {}) };
   // A <c> without s shows xf 0 even inside a styled row or column: only cells missing from the file inherit.
   if (withLayout) cell.style = unsignedInt(rawStyle) ?? 0;
   return cell;
 }
 
-export function parseSheet(xml: string, name: string, part: string, strings: string[], formats?: Map<number, string>, withLayout = true): SheetData {
+export function parseSheet(xml: string, name: string, part: string, strings: string[], formats?: Map<number, string>, withLayout = true, date1904 = false): SheetData {
   const sheet: SheetData = { name, part, rows: new Map(), maxRow: 0, maxCol: 0 };
   const data = /<sheetData\b[^>]*?(?:\/>|>([\s\S]*?)<\/sheetData>)/.exec(xml);
   const layout = withLayout ? readSheetLayout(data ? xml.slice(0, data.index) : xml, data ? xml.slice(data.index + data[0].length) : '') : undefined;
@@ -168,7 +169,7 @@ export function parseSheet(xml: string, name: string, part: string, strings: str
       let col = implicitCol + 1, row = implicitRow;
       if (ref) { const m = /^([A-Za-z]+)(\d+)$/.exec(ref); if (m) { col = lettersToCol(m[1]); row = Number(m[2]); } }
       implicitCol = col;
-      const cell = parseCellXml(cm[1], cm[2] ?? '', strings, formats, withLayout);
+      const cell = parseCellXml(cm[1], cm[2] ?? '', strings, formats, withLayout, date1904);
       if (cell) setCell(sheet, row, col, cell);
       else if (layout && row >= 1 && row <= MAX_ROWS && col >= 1 && col <= MAX_COLS) {
         const rawStyle = attr(cm[1], 's');
@@ -210,17 +211,17 @@ export async function readWorkbook(zip: JSZip, signal?: AbortSignal, withLayout 
   const formats = parseStyleFormats(stylesXml);
   const theme = withLayout && stylesXml && /\btheme\s*=/.test(stylesXml) ? await readTheme(zip, signal) : undefined;
   const styles = withLayout ? parseCellStyles(stylesXml, theme) : undefined;
+  const workbookXml = plainSpreadsheetMl(await readPart(zip, 'xl/workbook.xml', signal));
+  const markup = (workbookXml ?? '').replace(/<!--[\s\S]*?-->|<\?[\s\S]*?\?>|<!\[CDATA\[[\s\S]*?\]\]>/g, '');
+  const workbookPr = /<(?:[\w.-]+:)?workbookPr\b[^>]*>/.exec(markup)?.[0];
+  const date1904 = workbookPr !== undefined && xmlTrue(attr(workbookPr, 'date1904'));
   const sheets: SheetData[] = [];
   for (const info of await listSheets(zip, signal)) {
     signal?.throwIfAborted();
     const xml = await readPart(zip, info.part, signal);
     if (xml === undefined) throw new XlsxError('CORRUPT', t('xlsx_reader_5', [info.name, info.part]));
-    sheets.push(parseSheet(plainSpreadsheetMl(xml), info.name, info.part, strings, formats, withLayout));
+    sheets.push(parseSheet(plainSpreadsheetMl(xml), info.name, info.part, strings, formats, withLayout, date1904));
   }
   signal?.throwIfAborted();
-  const workbookXml = plainSpreadsheetMl(await readPart(zip, 'xl/workbook.xml', signal));
-  const markup = (workbookXml ?? '').replace(/<!--[\s\S]*?-->|<\?[\s\S]*?\?>|<!\[CDATA\[[\s\S]*?\]\]>/g, '');
-  const workbookPr = /<(?:[\w.-]+:)?workbookPr\b[^>]*>/.exec(markup)?.[0];
-  const date1904 = workbookPr !== undefined && xmlTrue(attr(workbookPr, 'date1904'));
   return { sheets, ...(date1904 ? { date1904: true as const } : {}), ...(styles ? { styles } : {}), ...(formats.size ? { numberFormats: formats } : {}) };
 }

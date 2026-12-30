@@ -89,10 +89,11 @@ export class ExcelView extends FileView {
 
   constructor(leaf: WorkspaceLeaf, private host: ViewHost) {
     super(leaf);
-    // F2 is Obsidian's rename hotkey and its keymap runs it before any DOM key handler of the grid. Only a scope owned
-    // by the view outranks that command; returning false keeps the rename from running too.
+    // F2 is Obsidian's rename hotkey and Ctrl+S its command to save a note. Its keymap runs them before any DOM key
+    // handler of the view. Only a scope owned by the view outranks them; returning false keeps them from running too.
     this.scope = new Scope(this.app.scope);
     this.scope.register([], 'F2', () => { this.onF2(); return false; });
+    this.scope.register(['Mod'], 's', () => { if (this.session) { void this.save(); return false; } });
   }
 
   getViewType(): string { return VIEW_TYPE; }
@@ -115,7 +116,6 @@ export class ExcelView extends FileView {
     await super.onOpen();
     // Registered once per view, not per file; the handlers do nothing while no workbook is loaded.
     this.register(() => this.endDrag());
-    this.registerDomEvent(this.contentEl, 'keydown', e => { if (this.session && (e.ctrlKey || e.metaKey) && e.key === 's') { e.preventDefault(); void this.save(); } });
     this.registerEvent(this.app.workspace.on('active-leaf-change', leaf => { if (leaf === this.leaf && this.session) this.host.activate(this.session.path); }));
   }
 

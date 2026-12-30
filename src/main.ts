@@ -23,6 +23,8 @@ export default class ExcelHandsPlugin extends Plugin implements ViewHost, Result
   xlsxOwner: string | undefined;
   private sessions = new Map<string, WorkbookSession>();
   private readOnly = new Map<string, ReadOnlySnapshot>();
+  private saves = new WeakMap<WorkbookSession, Promise<void>>();
+  private opening = new Map<string, Promise<WorkbookSession>>();
   /** Path of the workbook the person last looked at; views are looked up from it, never held. */
   private lastActivePath: string | undefined;
   private lastEditNote?: { leaf: WorkspaceLeaf; file: TFile };
@@ -192,7 +194,7 @@ export default class ExcelHandsPlugin extends Plugin implements ViewHost, Result
     signal.throwIfAborted();
     const opened = this.openResultSession(path);
     if (opened) return { session: opened, origin: { kind: 'open', sessionId: opened.sessionId } };
-    const snapshot = await this.readOnlySnapshot(path, signal, true);
+    const snapshot = await this.readOnlySnapshot(path, signal);
     signal.throwIfAborted();
     const current = this.openResultSession(path);
     if (current) return { session: current, origin: { kind: 'open', sessionId: current.sessionId } };
@@ -242,7 +244,16 @@ export default class ExcelHandsPlugin extends Plugin implements ViewHost, Result
     await leaf.setViewState({ type: VIEW_TYPE, state: { file: file.path }, active: true });
   }
 
-  async openSession(file: TFile): Promise<WorkbookSession> {
+  /** Two panes that open a workbook at the same time, as when Obsidian starts, share one session. */
+  openSession(file: TFile): Promise<WorkbookSession> {
+    const running = this.opening.get(file.path);
+    if (running) return running;
+    const next = this.loadSession(file).finally(() => this.opening.delete(file.path));
+    this.opening.set(file.path, next);
+    return next;
+  }
+
+  private async loadSession(file: TFile): Promise<WorkbookSession> {
     const bytes = new Uint8Array(await this.app.vault.readBinary(file));
     const hash = await sha256Hex(bytes);
     const existing = this.sessions.get(file.path);
@@ -253,21 +264,34 @@ export default class ExcelHandsPlugin extends Plugin implements ViewHost, Result
   }
 
   private async loadReadOnly(path: string, signal?: AbortSignal): Promise<WorkbookSession | undefined> {
-    return (await this.readOnlySnapshot(path, signal))?.session;
+    const saved = () => { const file = this.app.vault.getAbstractFileByPath(path); return file instanceof TFile ? file.stat.mtime : undefined; };
+    // Saved while it was being read: read the new cells, unless it keeps changing. Half a file does not open.
+    for (let again = 0; ; again++) {
+      const before = saved();
+      try {
+        const snapshot = await this.readOnlySnapshot(path, signal);
+        if (again === 2 || !snapshot || snapshot.mtime === snapshot.mtimeBefore) return snapshot?.session;
+      } catch (error) {
+        if (again === 2 || signal?.aborted || saved() === before) throw error;
+      }
+    }
   }
 
-  private async readOnlySnapshot(path: string, signal?: AbortSignal, requireStableCache = false): Promise<ReadOnlySnapshot | undefined> {
+  private async readOnlySnapshot(path: string, signal?: AbortSignal): Promise<ReadOnlySnapshot | undefined> {
     signal?.throwIfAborted();
     const file = this.app.vault.getAbstractFileByPath(path);
     if (!(file instanceof TFile) || file.extension.toLowerCase() !== 'xlsx') return undefined;
     const cached = this.readOnly.get(path);
-    if (cached && cached.mtime === file.stat.mtime && (!requireStableCache || cached.mtimeBefore === cached.mtime)) return cached;
+    if (cached?.mtime === file.stat.mtime) return cached;
     const mtimeBefore = file.stat.mtime;
     const bytes = new Uint8Array(await this.app.vault.readBinary(file));
     signal?.throwIfAborted();
     const session = await WorkbookSession.load(path, bytes, await sha256Hex(bytes), `xl-ro-${Date.now().toString(36)}-${++this.counter}`, signal);
     signal?.throwIfAborted();
-    const snapshot = { mtime: file.stat.mtime, mtimeBefore, session };
+    const now = this.app.vault.getAbstractFileByPath(path);
+    const snapshot = { mtime: (now instanceof TFile ? now : file).stat.mtime, mtimeBefore, session };
+    // Saved while it was being read: these may be the old cells, so the next call reads the file again.
+    if (snapshot.mtime !== mtimeBefore) return snapshot;
     this.readOnly.set(path, snapshot);
     if (this.readOnly.size > 5) this.readOnly.delete(this.readOnly.keys().next().value as string);
     return snapshot;
@@ -308,7 +332,16 @@ export default class ExcelHandsPlugin extends Plugin implements ViewHost, Result
     };
   }
 
-  async save(session: WorkbookSession): Promise<void> {
+  /** A second save waits for the first, which it would otherwise take for a change from outside. */
+  save(session: WorkbookSession): Promise<void> {
+    const running = this.saves.get(session);
+    if (!running && !session.dirty) return Promise.resolve();
+    const next = running ? running.then(() => session.dirty ? this.saveNow(session) : undefined) : this.saveNow(session);
+    this.saves.set(session, next);
+    return next.finally(() => { if (this.saves.get(session) === next) this.saves.delete(session); });
+  }
+
+  private async saveNow(session: WorkbookSession): Promise<void> {
     try {
       const report = await saveSession(session, this.storage());
       new Notice(t('main_5', [report.edits, report.backup]));

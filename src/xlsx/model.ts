@@ -13,6 +13,8 @@ export interface Cell {
   error?: boolean;
   /** Number format code (not General) of a numeric cell, so it can be shown as a person sees it in Excel. */
   fmt?: string;
+  /** The number counts days from 1904-01-01 and not from 1900, as the whole workbook does. */
+  date1904?: true;
   /** Explicit worksheet style index, used for display. */
   style?: number;
 }
@@ -25,6 +27,8 @@ export interface SheetData {
   maxRow: number;
   maxCol: number;
   layout?: SheetLayout;
+  /** What sheetDataExtent found, until a cell changes. Null where the sheet has no data. */
+  extent?: RangeRef | null;
 }
 
 export interface WorkbookData {
@@ -34,8 +38,14 @@ export interface WorkbookData {
   numberFormats?: Map<number, string>;
 }
 
-/** Bounds of the cells that hold a value, a formula or an error. Cells a damaged file places off the worksheet grid are ignored. */
+/** Bounds of the cells that hold a value, a formula or an error. Looking at every cell for each read made large sheets slow. */
 export function sheetDataExtent(sheet: SheetData): RangeRef | undefined {
+  if (sheet.extent === undefined) sheet.extent = scanExtent(sheet) ?? null;
+  return sheet.extent ?? undefined;
+}
+
+/** Cells a damaged file places off the worksheet grid are ignored. */
+function scanExtent(sheet: SheetData): RangeRef | undefined {
   let extent: RangeRef | undefined;
   for (const [row, cells] of sheet.rows) {
     if (!Number.isInteger(row) || row < 1 || row > MAX_ROWS) continue;
@@ -56,7 +66,16 @@ export function getCell(sheet: SheetData, row: number, col: number): Cell | unde
   return sheet.rows.get(row)?.get(col);
 }
 
+/** The blank cell of a vertical merge as a person sees it: with the content of the merge's first row. Undefined elsewhere. */
+export function mergedAbove(sheet: SheetData, row: number, col: number): { row: number; cell: Cell } | undefined {
+  const start = sheet.layout?.merges.mergeAt(row, col)?.start;
+  if (!start || start.col !== col || start.row >= row) return undefined;
+  const own = getCell(sheet, row, col), cell = getCell(sheet, start.row, col);
+  return cell && (!own || own.value === '' && own.formula === undefined) ? { row: start.row, cell } : undefined;
+}
+
 export function setCell(sheet: SheetData, row: number, col: number, cell: Cell | undefined): void {
+  if (sheet.extent !== undefined) sheet.extent = undefined;
   let r = sheet.rows.get(row);
   if (!cell || (cell.value === null && cell.formula === undefined)) { r?.delete(col); return; }
   if (!r) { r = new Map(); sheet.rows.set(row, r); }
@@ -83,7 +102,7 @@ export function parseInput(text: string): CellInput {
 export function displayText(cell: Cell | undefined): string {
   if (!cell || cell.value === null) return '';
   if (typeof cell.value === 'boolean') return cell.value ? 'TRUE' : 'FALSE';
-  if (typeof cell.value === 'number' && cell.fmt) return formatNumeric(cell.value, cell.fmt);
+  if (typeof cell.value === 'number' && cell.fmt) return formatNumeric(cell.value, cell.fmt, cell.date1904);
   return String(cell.value);
 }
 

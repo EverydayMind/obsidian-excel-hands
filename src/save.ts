@@ -29,10 +29,17 @@ export async function sha256Hex(bytes: Uint8Array): Promise<string> {
  * check and the write cannot be excluded; the backup is what covers that.
  */
 export async function saveSession(session: WorkbookSession, storage: SaveStorage, hash: (b: Uint8Array) => Promise<string> = sha256Hex): Promise<SaveReport> {
+  const pending = session.beginSave();
+  let written = false;
+  const watched: SaveStorage = { read: path => storage.read(path), backup: (path, bytes) => storage.backup(path, bytes), write: (path, bytes) => { written = true; return storage.write(path, bytes); } };
+  try { return await write(session, pending, watched, hash); } catch (error) { session.saveFailed(written); throw error; }
+}
+
+async function write(session: WorkbookSession, pending: ReturnType<WorkbookSession['beginSave']>, storage: SaveStorage, hash: (b: Uint8Array) => Promise<string>): Promise<SaveReport> {
   const onDisk = await storage.read(session.path);
   if (await hash(onDisk) !== session.diskHash) throw new SaveError('CONFLICT', t('save_0'));
-  const edits = session.pendingEdits();
-  const bytes = await session.buildSaveBytes();
+  const edits = [...pending.values()];
+  const bytes = await session.buildSaveBytes(pending);
   const check = await readWorkbook(await openPackage(bytes));
   for (const e of edits) {
     const sheet = check.sheets.find(s => s.name === e.sheet);
@@ -47,6 +54,6 @@ export async function saveSession(session: WorkbookSession, storage: SaveStorage
   const written = await hash(await storage.read(session.path));
   const expected = await hash(bytes);
   if (written !== expected) throw new SaveError('WRITE_MISMATCH', t('save_2', [backup]));
-  session.markSaved(bytes, expected, check);
+  session.markSaved(bytes, expected, check, pending);
   return { bytes: bytes.length, edits: edits.length, backup, hash: expected };
 }

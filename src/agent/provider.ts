@@ -1,6 +1,7 @@
 import { findCells } from '../find';
 import { MAX_COLS, lettersToCol } from '../xlsx/address';
 import { groupColumns } from '../groupHint';
+import { divided } from '../exact';
 import { type SheetData, sheetDataExtent } from '../xlsx/model';
 import { getLocale, translator, type Locale } from '../i18n/locale';
 import { DEFAULT_EXTRACT, type ExtractFormat, MAX_AGENT_CELLS, type ValueMode, extractRange, unknownColumns } from '../extract';
@@ -133,6 +134,8 @@ function jsonText(value: Json | undefined): string {
   return String(value);
 }
 
+const thousands = (n: number) => n.toLocaleString('en-US');
+
 class ToolFailure extends Error {
   constructor(public result: ToolResult) { super(result.content[0].text); }
 }
@@ -261,6 +264,20 @@ export function createAgentProvider(host: AgentHostPort, options: { version: str
     return end.row === range.end.row && end.col === range.end.col ? range : { start: range.start, end };
   }
 
+  /** Says that a format shows the numbers of a column divided. A model that got 1500000 under "thousand KRW" answered a thousand times too much. */
+  function scaleNotes({ scaledColumns, valueMode }: ReturnType<typeof extractRange>, summary: boolean): string[] {
+    const alike = new Map<string, typeof scaledColumns>();
+    for (const item of scaledColumns) {
+      const key = item.cells === undefined ? String(item.dividedBy) : `${item.column} ${item.dividedBy}`;
+      alike.set(key, [...(alike.get(key) ?? []), item]);
+    }
+    return [...alike.values()].map(items => {
+      const [{ dividedBy, stored, shown, cells, numbers = 0 }] = items, by = thousands(dividedBy), names = items.map(item => item.column).join(', ');
+      return t('scale_fact', [cells === undefined ? t('scale_all', [names]) : t('scale_some', [names, numbers, cells]), by, stored, shown])
+        + (valueMode === 'raw' ? t('scale_raw') + (cells === undefined ? t('scale_unit', [by]) : '') : t('scale_shown')) + (summary ? t('scale_summary') : '');
+    });
+  }
+
   function extractFor(session: WorkbookSession, sheetName: string | undefined, range: RangeRef, args: JsonObject, revisionNote?: string, sizing = false, includeFacts: boolean | { extent: RangeRef | undefined } = false, asked?: RangeRef): ToolResult {
     const sheet = session.sheetByName(sheetName);
     if (!sheet) throw missingSheet(session, sheetName, 'agent_provider_48');
@@ -294,10 +311,13 @@ export function createAgentProvider(host: AgentHostPort, options: { version: str
       ...(e.unavailableFormulas ? [t('agent_provider_59', [e.unavailableFormulas])] : []),
       ...(revisionNote ? [revisionNote] : []),
     ];
+    // Below the table, next to where the numbers are used. Far above them the unit is taken from the header alone.
+    const below = [...scaleNotes(e, args.summary === true), ...(e.date1904 ? [t('raw_1904', [e.date1904.stored, e.date1904.shown])] : [])].map(line => `\n${line}`).join('');
     const result: ToolResult = {
-      content: [{ type: 'text', text: `${notes.join('\n')}\n\n${e.text}` }],
+      content: [{ type: 'text', text: `${notes.join('\n')}\n\n${e.text}${below}` }],
       structuredContent: { path: session.path, sheet: e.sheet, range: e.range, revision: session.revision, sessionId: session.sessionId, dirty: session.dirty,
-        ...(extent ? { dataExtent: extent.data } : {}), cells: e.cells, valueMode: e.valueMode, formulaCells: e.formulaCells, uncalculated: e.uncalculated, unavailableFormulas: e.unavailableFormulas, columns: e.data.columns, rows: e.data.rows as Json },
+        ...(extent ? { dataExtent: extent.data } : {}), cells: e.cells, valueMode: e.valueMode, formulaCells: e.formulaCells, uncalculated: e.uncalculated, unavailableFormulas: e.unavailableFormulas,
+        ...(e.scaledColumns.length ? { scaledColumns: e.scaledColumns as unknown as Json } : {}), ...(e.date1904 ? { dateSystem: 1904 } : {}), columns: e.data.columns, rows: e.data.rows as Json },
       _meta: { 'dev.agentinterop/resource': { path: session.path } },
     };
     if (extent) addOtherSheets(result, session, e.sheet, extent.text);
@@ -319,8 +339,8 @@ export function createAgentProvider(host: AgentHostPort, options: { version: str
     if (!sizing && includeFacts) {
       if (asked) addFacts(result, t('range_shown', [rangeToA1(asked), e.range]), { requestedRange: rangeToA1(asked) }, extent?.text);
       const errors: string[] = [];
-      for (const [row, cells] of sheet.rows) if (row >= range.start.row && row <= range.end.row) {
-        for (const [col, cell] of cells) if (col >= range.start.col && col <= range.end.col && cell.error) errors.push(`${colToLetters(col)}${row}`);
+      for (let row = range.start.row; row <= range.end.row; row++) {
+        for (const [col, cell] of sheet.rows.get(row) ?? []) if (col >= range.start.col && col <= range.end.col && cell.error) errors.push(`${colToLetters(col)}${row}`);
       }
       const layout = sheet.layout;
       const merges = layout?.merges.ranges.filter(m => m.start.row <= range.end.row && m.end.row >= range.start.row && m.start.col <= range.end.col && m.end.col >= range.start.col).map(rangeToA1);
@@ -499,30 +519,33 @@ export function createAgentProvider(host: AgentHostPort, options: { version: str
           try {
             result = aggregateRange(sheet, range, { groupBy: jsonText(args?.groupBy), ...(typeof args?.value === 'string' ? { value: args.value } : {}),
               ...(typeof args?.function === 'string' ? { fn: args.function as AggregateFunction } : {}), ...(typeof args?.sort === 'string' ? { sort: args.sort as AggregateSort } : {}),
-              ...(args?.where !== undefined ? { where: args.where } : {}), ...(session.workbook.date1904 ? { date1904: true } : {}),
+              ...(args?.where !== undefined ? { where: args.where } : {}),
               ...(args?.limit !== undefined ? { limit: args.limit as number } : {}), ...(typeof args?.header === 'boolean' ? { header: args.header } : {}) }, locale);
           } catch (error) {
             if (error instanceof AggregateError) return fail('INVALID_ARGUMENT', error.message, true, { problems: error.problems });
             throw error;
           }
-          const shownValue = (value: number | null) => value === null ? 'null' : result.valueFormat === 'percent' ? `${toPercent(value)}%` : String(value);
+          const scale = result.valueScale, screenUnit = scale && scale.cells === undefined ? scale.dividedBy : 1;
+          const shownValue = (value: number | null) => value === null ? 'null' : result.valueFormat === 'percent' ? `${toPercent(value)}%`
+            : screenUnit > 1 ? t('scale_value', [value, divided(value, screenUnit)]) : String(value);
           // An explicit mean of a rate column carries two series: the ratio of the sums and the plain mean, each under its own name.
           const both = result.ratioOfSums && result.chart.series;
           const tidy = (value: number | null) => value === null ? 'null' : result.valueFormat === 'percent' ? `${(value * 100).toFixed(1)}%` : String(Number(value.toPrecision(12)));
           const extent = extentInfo(sheetDataExtent(sheet), { path: session.path, sheet: sheet.name }, range, args, true);
           const lines = [
             t('agent_provider_74', [session.path, result.sheet, result.range, result.groupColumn, result.valueColumn ? `${result.valueColumn} ` : '', result.function, result.groupCount, result.truncated ? t('agent_provider_75', [result.groups.length]) : '']),
-            t('agent_provider_76', [result.validRows, result.totalRows, result.excludedRows ? t('agent_provider_77', [result.excludedRows]) : '', result.missingGroupRows ? t('agent_provider_78', [result.missingGroupRows]) : '', result.uncalculatedValues ? t('agent_provider_79', [result.uncalculatedValues]) : ''])
-              + (result.headerRow ? t('aggregate_header', [headerRowText(result)]) : '') + (result.leftOutTotalRows ? t('aggregate_total_rows', [leftOutText(result, t)]) : ''),
+            t('agent_provider_76', [result.validRows, result.totalRows, result.excludedRows > result.uncalculatedValues ? t('agent_provider_77', [result.excludedRows - result.uncalculatedValues]) : '', result.missingGroupRows ? t('agent_provider_78', [result.missingGroupRows]) : '', result.uncalculatedValues ? t('agent_provider_79', [result.uncalculatedValues]) : ''])
+              + (result.headerRow ? t('aggregate_header', [headerRowText(result)]) : '') + (result.leftOutTotalRows ? t('aggregate_total_rows', [leftOutText(result, t)]) : '')
+              + (result.mergedRows ? t('aggregate_merged', [result.mergedRows]) : ''),
             ...(result.where ? [(() => {
               const w = result.where;
               const symbols = { eq: '=', ne: '≠', contains: t('where_contains'), gt: '>', gte: '≥', lt: '<', lte: '≤' };
               // Text values are always quoted so a value cannot read as another condition; ordered values are validated numbers or dates.
               const description = w.conditions.map(c => `${c.column} ${symbols[c.op]} ${['eq', 'ne', 'contains'].includes(c.op) ? JSON.stringify(c.value) : c.value}`).join(t('where_and'));
               const details = w.incomparableByCondition.map((count, i) => count ? `where[${i}] ${count}` : '').filter(Boolean).join(', ');
-              const dateNote = w.date1904 && w.conditions.some(c => ['gt', 'gte', 'lt', 'lte'].includes(c.op) && /^\d{4}-\d{2}-\d{2}$/.test(c.value)) ? t('where_1904') : '';
               const percentNote = (w.percentConditions ?? []).map(c => '\n' + t('where_fraction', [c.column, c.shown, c.stored, c.value, c.comparedAsPercent, c.fraction])).join('');
-              return t('where_result', [description, w.checkedRows, w.matchedRows, w.mismatchedRows, w.incomparableRows]) + (details ? t('where_incomparable', [details]) : '') + dateNote + percentNote;
+              const scaleNote = (w.scaledConditions ?? []).map(c => '\n' + t('where_scaled', [c.column, thousands(c.dividedBy), c.stored, c.shown, c.value, c.inScreenUnit, c.storedFor])).join('');
+              return t('where_result', [description, w.checkedRows, w.matchedRows, w.mismatchedRows, w.incomparableRows]) + (details ? t('where_incomparable', [details]) : '') + percentNote + scaleNote;
             })()] : []),
             extent.text,
             ...((result.function === 'sum' || result.function === 'count') ? [t('agent_provider_80', [result.function, shownValue(result.total ?? null)])] : result.overall == null ? [] : both ? [t('result_ratio_overall', [both[0].name, tidy(result.overallRatioOfSums ?? null), both[1].name, tidy(result.overall)])] : [t('agent_provider_81', [result.function, shownValue(result.overall)])]),
@@ -532,6 +555,7 @@ export function createAgentProvider(host: AgentHostPort, options: { version: str
             ...(result.function === 'ratio' && result.ratio ? [t('result_ratio', [result.valueColumn ?? '', result.ratio.numerator, result.ratio.denominator])] : []),
             ...(session.dirty ? [t('agent_provider_82')] : []),
             ...result.groups.map((g, i) => both ? t('result_ratio_row', [g.group, both[0].name, tidy(result.ratioOfSums?.[i].value ?? null), both[1].name, tidy(g.value), g.rows]) : t('agent_provider_83', [g.group, shownValue(g.value), g.share !== undefined && g.share !== null ? ` (${(g.share * 100).toFixed(1)}%)` : '', g.changeRate !== undefined && g.changeRate !== null ? t('agent_provider_84', [(g.changeRate * 100).toFixed(1)]) : '', g.rows])),
+            ...(scale ? [t(screenUnit > 1 ? 'aggregate_scale' : 'aggregate_scale_some', [result.valueColumn ?? '', thousands(scale.dividedBy), scale.stored, scale.shown, scale.cells ?? 0])] : []),
           ];
           const response: ToolResult = { content: [{ type: 'text', text: lines.join('\n') }],
             structuredContent: { path: session.path, revision: session.revision, dirty: session.dirty, ...result, dataExtent: extent.data } as unknown as JsonObject,

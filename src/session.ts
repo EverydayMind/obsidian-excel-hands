@@ -20,6 +20,8 @@ export class WorkbookSession {
   private undoStack: UndoEntry[][] = [];
   private redoStack: UndoEntry[][] = [];
   private group: UndoEntry[] | undefined;
+  /** The history from before the save that is running. */
+  private held: { undo: UndoEntry[][]; redo: UndoEntry[][] } | undefined;
   activeSheet = 0;
   selection: { sheet: number; range: RangeRef } | undefined;
 
@@ -70,7 +72,7 @@ export class WorkbookSession {
     else if (input.kind === 'formula') setCell(sheet, row, col, { value: null, formula: input.formula, ...explicit });
     else {
       const fmt = before?.fmt ?? (style === undefined ? undefined : this.workbook.numberFormats?.get(style));
-      setCell(sheet, row, col, { value: input.value, ...explicit, ...(fmt && typeof input.value === 'number' ? { fmt } : {}) });
+      setCell(sheet, row, col, { value: input.value, ...explicit, ...(fmt && typeof input.value === 'number' ? { fmt, ...(this.workbook.date1904 ? { date1904: true as const } : {}) } : {}) });
     }
     // A typed formula has no cached result until Excel recalculates, which is why the cell shows blank until then.
     if (input.kind === 'formula' && before?.formula === input.formula && before.value !== null) setCell(sheet, row, col, before);
@@ -118,27 +120,47 @@ export class WorkbookSession {
     return true;
   }
 
-  /** Bytes with the pending edits patched into the loaded file. The loaded package is not modified. */
-  async buildSaveBytes(): Promise<Uint8Array> {
-    if (!this.dirty) return this.source;
-    return (await patchWorkbook(this.source, [...this.pending.values()])).bytes;
+  /**
+   * The edits that a save starting now writes. Until it ends they cannot be undone: the file is about to hold them, and
+   * what they replaced (a shared formula, an error, a stored result) could not be written back as it was.
+   */
+  beginSave(): ReadonlyMap<string, PendingEdit> {
+    this.held = { undo: this.undoStack, redo: this.redoStack };
+    this.undoStack = []; this.redoStack = [];
+    return new Map(this.pending);
   }
 
-  markSaved(bytes: Uint8Array, hash: string, verified?: WorkbookData): void {
+  /** Gives the history back after a save that did not go through, unless the file may hold the edits by then. */
+  saveFailed(written: boolean): void {
+    if (this.held && !written) {
+      if (!this.undoStack.length && !this.redoStack.length) this.redoStack = this.held.redo;
+      this.undoStack = [...this.held.undo, ...this.undoStack].slice(-200);
+    }
+    this.held = undefined;
+  }
+
+  /** Bytes with the edits patched into the loaded file. The loaded package is not modified. */
+  async buildSaveBytes(edits: ReadonlyMap<string, PendingEdit> = this.pending): Promise<Uint8Array> {
+    if (!edits.size) return this.source;
+    return (await patchWorkbook(this.source, [...edits.values()])).bytes;
+  }
+
+  /** `saved` are the edits that the bytes hold. What was typed after that is still to be saved. */
+  markSaved(bytes: Uint8Array, hash: string, verified?: WorkbookData, saved: ReadonlyMap<string, PendingEdit> = new Map(this.pending)): void {
     this.source = bytes;
     this.diskHash = hash;
     if (verified) {
       for (const sheet of this.workbook.sheets) sheet.layout = verified.sheets.find(saved => saved.part === sheet.part)?.layout;
     } else {
-      for (const edit of this.pending.values()) {
+      for (const edit of saved.values()) {
         if (edit.input.kind !== 'clear' || edit.style === undefined) continue;
         const layout = this.sheetByName(edit.sheet)?.layout;
         if (layout) addStyledBlank(layout, edit.row, edit.col, edit.style);
       }
     }
-    this.pending.clear();
+    for (const [key, edit] of saved) if (this.pending.get(key) === edit) this.pending.delete(key);
     // Undo after a save could not restore what the file held, so history starts over.
-    this.undoStack = []; this.redoStack = [];
+    this.undoStack = []; this.redoStack = []; this.held = undefined;
     this.emit();
   }
 

@@ -75,16 +75,18 @@ export function aggregatePresentation(result: AggregateResult, locale: Locale) {
   }
   if (result.headerRow) facts.push(say('panel_header_row', [headerRowText(result)]));
   if (result.leftOutTotalRows) facts.push(say('panel_total_rows', [leftOutText(result, say)]));
+  if (result.mergedRows) facts.push(say('panel_merged_rows', [result.mergedRows]));
   if (result.where) {
     const where = result.where;
     facts.push(say('panel_where_facts', [where.matchedRows, where.mismatchedRows, where.incomparableRows]));
-    if (where.date1904 && where.conditions.some(condition => isOrdered(condition.op) && /^\d{4}-\d{2}-\d{2}$/.test(condition.value))) {
-      facts.push(say('panel_date1904'));
-    }
   }
   facts.push(additive ? say('panel_total', [formatted(result.total, isPercent)])
     : say('panel_overall', [say(calculationLabels[result.function]), formatted(result.overall, isPercent)]));
   if (result.cachedFormulaValues) facts.push(say('panel_cached_formula', [result.cachedFormulaValues]));
+  if (result.valueScale) {
+    const { dividedBy, stored, shown, cells } = result.valueScale;
+    facts.push(say(cells === undefined ? 'panel_scale' : 'panel_scale_some', [number.format(dividedBy), number.format(stored), shown, cells ?? 0]));
+  }
   if (result.truncated) facts.push(say('panel_group_limit', [result.groupCount, result.groups.length]));
   const headers = [say('panel_group'), say('panel_value'), ...(additive ? [say('panel_share')] : []),
     ...(ordered ? [say('panel_change')] : []), say('panel_row_count')];
@@ -141,7 +143,7 @@ export function aggregateInputComplete(fn: AggregateFunction, value: string | un
 export function aggregateInputKey(sessionId: string, revision: number, sheet: string, range: RangeRef, options: AggregateOptions): string {
   const normalized = normalizeRange(range);
   return JSON.stringify([sessionId, revision, sheet, normalized, options.groupBy, options.value ?? null, options.fn ?? null,
-    options.sort ?? null, options.header ?? null, options.date1904 ?? false, options.limit ?? null, options.where ?? null]);
+    options.sort ?? null, options.header ?? null, options.limit ?? null, options.where ?? null]);
 }
 
 export type SearchOrigin = { kind: 'open'; sessionId: string } | { kind: 'readonly'; mtimeBefore: number; mtimeAfter: number; diskHash: string };

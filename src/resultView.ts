@@ -471,7 +471,7 @@ export class ExcelResultView extends ItemView {
     }
     const options: AggregateOptions = {
       groupBy: this.grouping, value: this.value || undefined, fn: this.calculation, sort: this.sort,
-      where: conditions.length ? conditions : undefined, header: this.header, limit: 100, date1904: session.workbook.date1904,
+      where: conditions.length ? conditions : undefined, header: this.header, limit: 100,
     };
     const key = aggregateInputKey(session.sessionId, session.revision, sheet.name, range, options);
     if (!force && key === this.lastAggregateKey) return;

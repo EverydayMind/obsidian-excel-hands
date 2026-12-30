@@ -1,7 +1,7 @@
 import { getLocale, translator, type Locale } from './i18n/locale';
 import { type RangeRef, colToLetters, lettersToCol, normalizeRange, rangeSize, rangeToA1 } from './xlsx/address';
 import { type Cell, type CellValue, type SheetData, displayText, getCell } from './xlsx/model';
-import { showsCalendarDate, shownDividedBy } from './xlsx/numfmt';
+import { losesDigits, scaleOnScreen, showsCalendarDate } from './xlsx/numfmt';
 import { columnName, headerEnd, headerRow, rowList, totalRowsIn } from './tableBounds';
 import { sumOf } from './exact';
 
@@ -53,7 +53,7 @@ export interface Extracted {
 }
 
 /** `cells` of the `numbers` in the column are shown so; both are left out when all of them are. */
-export interface ScaledColumn { column: string; dividedBy: number; stored: number; shown: string; cells?: number; numbers?: number }
+export interface ScaledColumn { column: string; dividedBy: number; stored: number; shown: string; cells?: number; numbers?: number; rounded?: number }
 
 export interface ColumnSummary { column: string; numbers: number; sum: number; min: number; max: number }
 
@@ -97,7 +97,7 @@ export function extractRange(file: string, sheet: SheetData, range: RangeRef, op
   const raw: CellValue[][] = [];
   const wanted = options.columns?.length ? new Set(options.columns.map(c => lettersToCol(c))) : undefined;
   let uncalculated = 0, formulaCells = 0, unavailableFormulas = 0, date1904: Extracted['date1904'];
-  type Shown = { cells: number; stored: number; shown: string };
+  type Shown = { cells: number; stored: number; shown: string; rounded: number };
   const scales = new Map<number, Map<number, Shown>>(), numbers = new Map<number, number>();
   for (let row = r.start.row; row <= r.end.row; row++) {
     const line: CellValue[] = [], rawLine: CellValue[] = [];
@@ -111,13 +111,13 @@ export function extractRange(file: string, sheet: SheetData, range: RangeRef, op
       if (options.valueMode === 'raw' && !date1904 && cell?.date1904 && cell.fmt && (!wanted || wanted.has(col)) && typeof cell.value === 'number' && showsCalendarDate(cell.value, cell.fmt))
         date1904 = { stored: cell.value, shown: displayText(cell) };
       if ((!wanted || wanted.has(col)) && typeof cell?.value === 'number' && cell.value !== 0 && !(options.valueMode === 'formulas' && cell.formula !== undefined)) {
-        const { value, fmt } = cell, by = fmt ? shownDividedBy(value, fmt) : 1;
+        const { value, fmt } = cell, scale = fmt ? scaleOnScreen(value, fmt) : undefined, by = scale?.dividedBy ?? 1;
         numbers.set(col, (numbers.get(col) ?? 0) + 1);
         if (by > 1) {
           let own = scales.get(col);
           if (!own) scales.set(col, own = new Map<number, Shown>());
-          const same = own.get(by);
-          if (same) same.cells++; else own.set(by, { cells: 1, stored: value, shown: displayText(cell).trim() });
+          const same = own.get(by), rounded = options.valueMode !== 'raw' && losesDigits(value, scale!) ? 1 : 0;
+          if (same) { same.cells++; same.rounded += rounded; } else own.set(by, { cells: 1, stored: value, shown: displayText(cell).trim(), rounded });
         }
       }
       line.push(cellOut(cell, options.valueMode));
@@ -147,8 +147,8 @@ export function extractRange(file: string, sheet: SheetData, range: RangeRef, op
       return { column, numbers: nums.length, sum: sumOf(nums), min: nums.length ? Math.min(...nums) : 0, max: nums.length ? Math.max(...nums) : 0 };
     }).filter(s => s.numbers > 0);
   }
-  const scaledColumns = [...scales].sort(([a], [b]) => a - b).flatMap(([col, own]) => [...own].map(([dividedBy, { cells, ...example }]): ScaledColumn =>
-    ({ column: colToLetters(col), dividedBy, ...example, ...(cells === numbers.get(col) ? {} : { cells, numbers: numbers.get(col) }) })));
+  const scaledColumns = [...scales].sort(([a], [b]) => a - b).flatMap(([col, own]) => [...own].map(([dividedBy, { cells, rounded, ...example }]): ScaledColumn =>
+    ({ column: colToLetters(col), dividedBy, ...example, ...(rounded ? { rounded } : {}), ...(cells === numbers.get(col) ? {} : { cells, numbers: numbers.get(col) }) })));
   let text: string;
   if (options.format === 'json') text = JSON.stringify(data, null, 2);
   else if (options.format === 'tsv') text = (useHeader ? [columns, ...rows] : rows).map(line => line.map(tsvCell).join('\t')).join('\n');

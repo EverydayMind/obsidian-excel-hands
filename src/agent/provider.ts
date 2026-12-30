@@ -264,6 +264,9 @@ export function createAgentProvider(host: AgentHostPort, options: { version: str
     return end.row === range.end.row && end.col === range.end.col ? range : { start: range.start, end };
   }
 
+  /** The unit that a sheet with such a format usually names. A model took the stored numbers for thousands and multiplied them again until it was told which numbers the unit belongs to. */
+  const scaleName = (dividedBy: number): string => t(`scale_name_${Math.min(15, Math.round(Math.log10(dividedBy)))}` as 'scale_name_3');
+
   /** Says that a format shows the numbers of a column divided. A model that got 1500000 under "thousand KRW" answered a thousand times too much. */
   function scaleNotes({ scaledColumns, valueMode }: ReturnType<typeof extractRange>, summary: boolean): string[] {
     const alike = new Map<string, typeof scaledColumns>();
@@ -272,9 +275,9 @@ export function createAgentProvider(host: AgentHostPort, options: { version: str
       alike.set(key, [...(alike.get(key) ?? []), item]);
     }
     return [...alike.values()].map(items => {
-      const [{ dividedBy, stored, shown, cells, numbers = 0 }] = items, by = thousands(dividedBy), names = items.map(item => item.column).join(', ');
+      const [{ dividedBy, stored, shown, cells, numbers = 0 }] = items, by = thousands(dividedBy), names = items.map(item => item.column).join(', '), rounded = items.reduce((sum, item) => sum + (item.rounded ?? 0), 0);
       return t('scale_fact', [cells === undefined ? t('scale_all', [names]) : t('scale_some', [names, numbers, cells]), by, stored, shown])
-        + (valueMode === 'raw' ? t('scale_raw') + (cells === undefined ? t('scale_unit', [by]) : '') : t('scale_shown')) + (summary ? t('scale_summary') : '');
+        + (valueMode === 'raw' ? t('scale_raw') + (cells === undefined ? t('scale_unit', [by, scaleName(dividedBy)]) : '') : rounded ? t('scale_rounded', [by, rounded]) : t('scale_shown')) + (summary ? t('scale_summary') : '');
     });
   }
 
@@ -555,7 +558,7 @@ export function createAgentProvider(host: AgentHostPort, options: { version: str
             ...(result.function === 'ratio' && result.ratio ? [t('result_ratio', [result.valueColumn ?? '', result.ratio.numerator, result.ratio.denominator])] : []),
             ...(session.dirty ? [t('agent_provider_82')] : []),
             ...result.groups.map((g, i) => both ? t('result_ratio_row', [g.group, both[0].name, tidy(result.ratioOfSums?.[i].value ?? null), both[1].name, tidy(g.value), g.rows]) : t('agent_provider_83', [g.group, shownValue(g.value), g.share !== undefined && g.share !== null ? ` (${(g.share * 100).toFixed(1)}%)` : '', g.changeRate !== undefined && g.changeRate !== null ? t('agent_provider_84', [(g.changeRate * 100).toFixed(1)]) : '', g.rows])),
-            ...(scale ? [t(screenUnit > 1 ? 'aggregate_scale' : 'aggregate_scale_some', [result.valueColumn ?? '', thousands(scale.dividedBy), scale.stored, scale.shown, scale.cells ?? 0])] : []),
+            ...(scale ? [t(screenUnit > 1 ? 'aggregate_scale' : 'aggregate_scale_some', [result.valueColumn ?? '', thousands(scale.dividedBy), scale.stored, scale.shown, scale.cells ?? 0, scaleName(scale.dividedBy)])] : []),
           ];
           const response: ToolResult = { content: [{ type: 'text', text: lines.join('\n') }],
             structuredContent: { path: session.path, revision: session.revision, dirty: session.dirty, ...result, dataExtent: extent.data } as unknown as JsonObject,

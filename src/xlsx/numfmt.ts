@@ -1,4 +1,4 @@
-import { fixed } from '../exact';
+import { fixed, multiplied, tidy } from '../exact';
 import { attr } from './xml';
 
 /** Built-in number formats that are not "General". Ids 14-22 are locale dates; they are shown in ISO style. */
@@ -159,12 +159,24 @@ function numberPart(fmt: string): { raw: string; index: number; main: string; fr
 
 const withoutLiterals = (section: string) => stripDecor(section.replace(/"[^"]*"|\\./g, ' '));
 
-/** By how much the screen divides a number: 1,000 under "#,##0,", which shows 1500000 as 1,500. Otherwise 1. */
-export function shownDividedBy(value: number, code: string): number {
-  if (!Number.isFinite(value) || !/[#0?],+(?![#0?,])/.test(code)) return 1;
+/** By how much the screen divides a number and the decimals that it leaves: 1,000 and 0 under "#,##0,", which shows 1500000 as 1,500. Otherwise 1. */
+export function scaleOnScreen(value: number, code: string): { dividedBy: number; decimals: number } {
+  const plain = { dividedBy: 1, decimals: 0 };
+  if (!Number.isFinite(value) || !/[#0?],+(?![#0?,])/.test(code)) return plain;
   const { section } = pickSection(code, value);
-  if (/^\s*@\s*$/.test(section) || isDateFormat(section) || isPercentFormat(code, value)) return 1;
-  return 1000 ** (numberPart(withoutLiterals(section))?.thousands ?? 0);
+  if (/^\s*@\s*$/.test(section) || isDateFormat(section) || isPercentFormat(code, value)) return plain;
+  const clean = withoutLiterals(section), part = numberPart(clean);
+  // An exponent says how large the number is; the comma before it is not followed.
+  return !part || /E[+-]/i.test(clean) ? plain : { dividedBy: 1000 ** part.thousands, decimals: part.fraction.length };
+}
+
+export const shownDividedBy = (value: number, code: string): number => scaleOnScreen(value, code).dividedBy;
+
+/** Whether the number that such a format shows, multiplied back, is another number than the stored one. */
+export function losesDigits(value: number, { dividedBy, decimals }: { dividedBy: number; decimals: number }): boolean {
+  const size = tidy(Math.abs(value)), step = dividedBy / 10 ** decimals;
+  // The last digit on screen stands for a whole number of units in nearly every sheet.
+  return Number.isInteger(step) && Number.isSafeInteger(size) ? size % step !== 0 : multiplied(Number(fixed(size, decimals, 1 / dividedBy)), dividedBy) !== size;
 }
 
 /** Digits spread over a format such as 000-00-00000, from the right. The first group takes all that are left over. */
